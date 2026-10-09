@@ -18,6 +18,7 @@ package metricsstore
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 
@@ -140,6 +141,70 @@ func TestMetricsStoreResourceVersion(t *testing.T) {
 	}
 	if rv := ms.LastStoreSyncResourceVersion(); rv != "127" {
 		t.Fatalf("expected resource version 127, got %v", rv)
+	}
+}
+
+func TestReplaceRemovesUnlistedObjects(t *testing.T) {
+	ms := NewMetricsStore([]string{}, func(_ interface{}) []metric.FamilyInterface { return nil })
+
+	for _, uid := range []types.UID{"keep", "drop"} {
+		if err := ms.Add(&v1.Service{ObjectMeta: metav1.ObjectMeta{UID: uid}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := []interface{}{
+		&v1.Service{ObjectMeta: metav1.ObjectMeta{UID: "keep"}},
+		&v1.Service{ObjectMeta: metav1.ObjectMeta{UID: "new"}},
+	}
+	if err := ms.Replace(list, "1"); err != nil {
+		t.Fatal(err)
+	}
+
+	got := map[types.UID]struct{}{}
+	ms.metrics.Range(func(key, _ interface{}) bool {
+		got[key.(types.UID)] = struct{}{}
+		return true
+	})
+	want := map[types.UID]struct{}{"keep": {}, "new": {}}
+	if !maps.Equal(got, want) {
+		t.Fatalf("expected store keys %v, got %v", want, got)
+	}
+}
+
+// A relist of unchanged objects must never expose a partially filled store to
+// a concurrent scrape. The metrics generator runs inside Replace for every
+// object, so counting the store from there checks each intermediate state.
+func TestReplaceDoesNotExposePartialStore(t *testing.T) {
+	const nObjects = 100
+
+	var ms *MetricsStore
+	checking := false
+	ms = NewMetricsStore([]string{}, func(_ interface{}) []metric.FamilyInterface {
+		if !checking {
+			return nil
+		}
+		n := 0
+		ms.metrics.Range(func(_, _ interface{}) bool {
+			n++
+			return true
+		})
+		if n != nObjects {
+			t.Fatalf("expected %d objects during relist, observed %d", nObjects, n)
+		}
+		return nil
+	})
+
+	list := make([]interface{}, nObjects)
+	for i := range list {
+		list[i] = &v1.Service{ObjectMeta: metav1.ObjectMeta{UID: types.UID(fmt.Sprintf("uid-%d", i))}}
+	}
+	if err := ms.Replace(list, "1"); err != nil {
+		t.Fatal(err)
+	}
+
+	checking = true
+	if err := ms.Replace(list, "2"); err != nil {
+		t.Fatal(err)
 	}
 }
 
