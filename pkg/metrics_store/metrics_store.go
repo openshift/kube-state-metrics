@@ -211,18 +211,16 @@ func (s *MetricsStore) GetByKey(_ string) (item interface{}, exists bool, err er
 // Replace will delete the contents of the store, using instead the given list,
 // and records the provided resourceVersion as the last sync resource version.
 //
-// The store is read concurrently by WriteAll, so it is never emptied: every
-// listed object is upserted first, and only then are the objects missing from
-// the list deleted. A scrape during a relist therefore sees each surviving
-// object, rather than whatever subset had been re-added so far.
+// The store is read concurrently by WriteAll, so it is never emptied: the
+// objects missing from the list are deleted first, and only then is every
+// listed object upserted. A scrape during a relist therefore sees each surviving
+// object, rather than whatever subset had been re-added so far, and never sees
+// a deleted object next to the objects that were created since.
 func (s *MetricsStore) Replace(list []interface{}, resourceVersion string) error {
 	listed := make(map[types.UID]struct{}, len(list))
 	for _, o := range list {
 		uid, err := objectUID(o)
 		if err != nil {
-			return err
-		}
-		if err := s.Add(o); err != nil {
 			return err
 		}
 		listed[uid] = struct{}{}
@@ -234,6 +232,12 @@ func (s *MetricsStore) Replace(list []interface{}, resourceVersion string) error
 		}
 		return true
 	})
+
+	for _, o := range list {
+		if err := s.Add(o); err != nil {
+			return err
+		}
+	}
 
 	s.setLastResourceVersion(resourceVersion)
 

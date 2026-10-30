@@ -208,6 +208,37 @@ func TestReplaceDoesNotExposePartialStore(t *testing.T) {
 	}
 }
 
+// Objects missing from a relist must be gone before the listed objects are
+// upserted, so a concurrent scrape never sees a deleted object next to the ones
+// created since.
+func TestReplaceDeletesUnlistedObjectsFirst(t *testing.T) {
+	var ms *MetricsStore
+	checking := false
+	ms = NewMetricsStore([]string{}, func(_ interface{}) []metric.FamilyInterface {
+		if !checking {
+			return nil
+		}
+		if _, ok := ms.metrics.Load(types.UID("drop")); ok {
+			t.Fatal("expected the unlisted object to be deleted before the listed ones are upserted")
+		}
+		return nil
+	})
+
+	for _, uid := range []types.UID{"keep", "drop"} {
+		if err := ms.Add(&v1.Service{ObjectMeta: metav1.ObjectMeta{UID: uid}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	checking = true
+	if err := ms.Replace([]interface{}{
+		&v1.Service{ObjectMeta: metav1.ObjectMeta{UID: "keep"}},
+		&v1.Service{ObjectMeta: metav1.ObjectMeta{UID: "new"}},
+	}, "1"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func BenchmarkAdd(b *testing.B) {
 	const nFamilies = 50
 
