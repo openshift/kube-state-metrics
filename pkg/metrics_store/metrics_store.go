@@ -20,6 +20,7 @@ import (
 	"sync"
 
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/types"
 
 	"k8s.io/kube-state-metrics/v2/pkg/metric"
 )
@@ -103,6 +104,15 @@ func (s *MetricsStore) Add(obj interface{}) error {
 	s.metrics.Store(o.GetUID(), renderFamilies(families))
 
 	return nil
+}
+
+// objectUID returns the UID an object is stored under.
+func objectUID(obj interface{}) (types.UID, error) {
+	o, err := meta.Accessor(obj)
+	if err != nil {
+		return "", err
+	}
+	return o.GetUID(), nil
 }
 
 // byteAppender is implemented by families that can render themselves into a
@@ -200,12 +210,31 @@ func (s *MetricsStore) GetByKey(_ string) (item interface{}, exists bool, err er
 
 // Replace will delete the contents of the store, using instead the given list,
 // and records the provided resourceVersion as the last sync resource version.
+//
+// The store is read concurrently by WriteAll, so it is never emptied: the
+// objects missing from the list are deleted first, and only then is every
+// listed object upserted. A scrape during a relist therefore sees each surviving
+// object, rather than whatever subset had been re-added so far, and never sees
+// a deleted object next to the objects that were created since.
 func (s *MetricsStore) Replace(list []interface{}, resourceVersion string) error {
-	s.metrics.Clear()
+	listed := make(map[types.UID]struct{}, len(list))
+	for _, o := range list {
+		uid, err := objectUID(o)
+		if err != nil {
+			return err
+		}
+		listed[uid] = struct{}{}
+	}
+
+	s.metrics.Range(func(key, _ interface{}) bool {
+		if _, ok := listed[key.(types.UID)]; !ok {
+			s.metrics.Delete(key)
+		}
+		return true
+	})
 
 	for _, o := range list {
-		err := s.Add(o)
-		if err != nil {
+		if err := s.Add(o); err != nil {
 			return err
 		}
 	}
