@@ -21,11 +21,22 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/cache"
 )
+
+// counterValue reads a prometheus.Counter without prometheus/testutil, which is
+// not present in the OpenShift fork's vendor tree.
+func counterValue(t *testing.T, c prometheus.Counter) float64 {
+	t.Helper()
+	var m dto.Metric
+	if err := c.Write(&m); err != nil {
+		t.Fatal(err)
+	}
+	return m.GetCounter().GetValue()
+}
 
 func TestGVKMapsResolveGVK(t *testing.T) {
 	type testcase struct {
@@ -445,7 +456,7 @@ func testCRDVersion(name string, served any) any {
 }
 
 func TestCRDUpdateAllUnservedVersionsTearsDown(t *testing.T) {
-	gvkp := groupVersionKindPlural{Group: "example.com", Version: "v1", Kind: "Foo", Plural: "foos"}
+	gvkp := groupVersionKindPlural{GroupVersionKind: schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Foo"}, Plural: "foos"}
 	r := &CRDiscoverer{}
 	if !r.AppendToMap(gvkp) {
 		t.Fatal("expected AppendToMap to register GVKP")
@@ -481,7 +492,7 @@ func TestCRDUpdateAllUnservedVersionsTearsDown(t *testing.T) {
 }
 
 func TestCRDUpdateUnservedPlusMalformedSkipsTeardown(t *testing.T) {
-	gvkp := groupVersionKindPlural{Group: "example.com", Version: "v1", Kind: "Foo", Plural: "foos"}
+	gvkp := groupVersionKindPlural{GroupVersionKind: schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Foo"}, Plural: "foos"}
 	r := &CRDiscoverer{}
 	if !r.AppendToMap(gvkp) {
 		t.Fatal("expected AppendToMap to register GVKP")
@@ -560,7 +571,7 @@ func TestApplyCRDUpdateSkipsUnchangedServedSet(t *testing.T) {
 	if r.WasUpdated {
 		t.Fatal("reordered versions with the same served set marked the cache dirty")
 	}
-	if got := testutil.ToFloat64(r.CRDsUpdateEventsCounter); got != 2 {
+	if got := counterValue(t, r.CRDsUpdateEventsCounter); got != 2 {
 		t.Fatalf("update counter = %v, want 2", got)
 	}
 

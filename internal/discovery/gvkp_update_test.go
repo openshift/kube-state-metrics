@@ -15,11 +15,20 @@ package discovery
 
 import (
 	"testing"
+
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
+func testGVKP(group, version, kind, plural string) groupVersionKindPlural {
+	return groupVersionKindPlural{
+		GroupVersionKind: schema.GroupVersionKind{Group: group, Version: version, Kind: kind},
+		Plural:           plural,
+	}
+}
+
 func TestEqualGVKPSet(t *testing.T) {
-	a := groupVersionKindPlural{Group: "example.com", Version: "v1", Kind: "Foo", Plural: "foos"}
-	b := groupVersionKindPlural{Group: "example.com", Version: "v1", Kind: "Bar", Plural: "bars"}
+	a := testGVKP("example.com", "v1", "Foo", "foos")
+	b := testGVKP("example.com", "v1", "Bar", "bars")
 	a2 := a
 	if !equalGVKPSet([]groupVersionKindPlural{a, b}, []groupVersionKindPlural{b, a2}) {
 		t.Fatal("expected equal sets ignoring order")
@@ -35,9 +44,9 @@ func TestEqualGVKPSet(t *testing.T) {
 }
 
 func TestDiffGVKPsPreservesUnchanged(t *testing.T) {
-	keep := groupVersionKindPlural{Group: "example.com", Version: "v1", Kind: "Keep", Plural: "keeps"}
-	drop := groupVersionKindPlural{Group: "example.com", Version: "v1", Kind: "Drop", Plural: "drops"}
-	add := groupVersionKindPlural{Group: "example.com", Version: "v2", Kind: "Keep", Plural: "keeps"}
+	keep := testGVKP("example.com", "v1", "Keep", "keeps")
+	drop := testGVKP("example.com", "v1", "Drop", "drops")
+	add := testGVKP("example.com", "v2", "Keep", "keeps")
 
 	removed, added := diffGVKPs(
 		[]groupVersionKindPlural{keep, drop},
@@ -54,7 +63,7 @@ func TestDiffGVKPsPreservesUnchanged(t *testing.T) {
 // TestCRDUpdateNoopDoesNotCloseStopChannel models the previous bug: status-only
 // CRD updates used Remove+Append for identical GVKPs and closed live stop channels.
 func TestCRDUpdateNoopDoesNotCloseStopChannel(t *testing.T) {
-	gvkp := groupVersionKindPlural{Group: "example.com", Version: "v1", Kind: "Foo", Plural: "foos"}
+	gvkp := testGVKP("example.com", "v1", "Foo", "foos")
 	r := &CRDiscoverer{}
 	if !r.AppendToMap(gvkp) {
 		t.Fatal("expected first AppendToMap to change the cache")
@@ -82,7 +91,7 @@ func TestCRDUpdateNoopDoesNotCloseStopChannel(t *testing.T) {
 }
 
 func TestCRDUpdateSkipsUnreadableNewGVKPs(t *testing.T) {
-	gvkp := groupVersionKindPlural{Group: "example.com", Version: "v1", Kind: "Foo", Plural: "foos"}
+	gvkp := testGVKP("example.com", "v1", "Foo", "foos")
 	r := &CRDiscoverer{
 		GVKToReflectorStopChanMap: make(map[string]chan struct{}),
 	}
@@ -112,8 +121,8 @@ func TestCRDUpdateSkipsUnreadableNewGVKPs(t *testing.T) {
 }
 
 func TestCRDUpdateAddsVersionWithoutClosingKeptChannel(t *testing.T) {
-	v1 := groupVersionKindPlural{Group: "example.com", Version: "v1", Kind: "Foo", Plural: "foos"}
-	v2 := groupVersionKindPlural{Group: "example.com", Version: "v2", Kind: "Foo", Plural: "foos"}
+	v1 := testGVKP("example.com", "v1", "Foo", "foos")
+	v2 := testGVKP("example.com", "v2", "Foo", "foos")
 	r := &CRDiscoverer{}
 	r.AppendToMap(v1)
 	keepCh := r.GVKToReflectorStopChanMap[v1.GroupVersionKind.String()]
@@ -139,7 +148,7 @@ func TestCRDUpdateAddsVersionWithoutClosingKeptChannel(t *testing.T) {
 }
 
 func TestCRDDeleteReAddChangesRevision(t *testing.T) {
-	gvkp := groupVersionKindPlural{Group: "example.com", Version: "v1", Kind: "Foo", Plural: "foos"}
+	gvkp := testGVKP("example.com", "v1", "Foo", "foos")
 	r := &CRDiscoverer{}
 	r.AppendToMap(gvkp)
 	firstRevision := r.cacheRevision
@@ -162,7 +171,7 @@ func TestCRDDeleteReAddChangesRevision(t *testing.T) {
 }
 
 func TestAppendToMapReturnsWhetherChanged(t *testing.T) {
-	gvkp := groupVersionKindPlural{Group: "example.com", Version: "v1", Kind: "Foo", Plural: "foos"}
+	gvkp := testGVKP("example.com", "v1", "Foo", "foos")
 	r := &CRDiscoverer{}
 	if !r.AppendToMap(gvkp) {
 		t.Fatal("first append should report change")
@@ -173,7 +182,7 @@ func TestAppendToMapReturnsWhetherChanged(t *testing.T) {
 }
 
 func TestAppendToMapRefreshesPlural(t *testing.T) {
-	gvkp := groupVersionKindPlural{Group: "example.com", Version: "v1", Kind: "Foo", Plural: "foos"}
+	gvkp := testGVKP("example.com", "v1", "Foo", "foos")
 	updated := gvkp
 	updated.Plural = "fooes"
 
@@ -203,7 +212,7 @@ func TestAppendToMapRefreshesPlural(t *testing.T) {
 }
 
 func TestRemoveFromMapReturnsWhetherChanged(t *testing.T) {
-	gvkp := groupVersionKindPlural{Group: "example.com", Version: "v1", Kind: "Foo", Plural: "foos"}
+	gvkp := testGVKP("example.com", "v1", "Foo", "foos")
 	r := &CRDiscoverer{}
 	r.AppendToMap(gvkp)
 	if !r.RemoveFromMap(gvkp) {
