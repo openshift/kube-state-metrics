@@ -143,6 +143,47 @@ func TestMetricsStoreResourceVersion(t *testing.T) {
 	}
 }
 
+// A relist of unchanged objects must never expose a partially filled store to
+// a concurrent scrape. The metrics generator runs inside Replace for every
+// object, so counting the store from there checks each intermediate state.
+//
+// On unfixed main, Replace calls Clear() before re-adding, so this fails with
+// observed < nObjects (OCPBUGS-138357 / upstream #3144). Expect FAIL before
+// the fix and PASS after.
+func TestReplaceDoesNotExposePartialStore(t *testing.T) {
+	const nObjects = 100
+
+	var ms *MetricsStore
+	checking := false
+	ms = NewMetricsStore([]string{}, func(_ interface{}) []metric.FamilyInterface {
+		if !checking {
+			return nil
+		}
+		n := 0
+		ms.metrics.Range(func(_, _ interface{}) bool {
+			n++
+			return true
+		})
+		if n != nObjects {
+			t.Fatalf("expected %d objects during relist, observed %d", nObjects, n)
+		}
+		return nil
+	})
+
+	list := make([]interface{}, nObjects)
+	for i := range list {
+		list[i] = &v1.Service{ObjectMeta: metav1.ObjectMeta{UID: types.UID(fmt.Sprintf("uid-%d", i))}}
+	}
+	if err := ms.Replace(list, "1"); err != nil {
+		t.Fatal(err)
+	}
+
+	checking = true
+	if err := ms.Replace(list, "2"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func BenchmarkAdd(b *testing.B) {
 	const nFamilies = 50
 
