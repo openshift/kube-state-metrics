@@ -26,10 +26,16 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
 
 	"k8s.io/kube-state-metrics/v2/pkg/allowdenylist"
+	"k8s.io/kube-state-metrics/v2/pkg/metric"
+	metricsstore "k8s.io/kube-state-metrics/v2/pkg/metrics_store"
 	"k8s.io/kube-state-metrics/v2/pkg/options"
 )
 
@@ -300,8 +306,7 @@ func TestCRReflectorStopChanRespondsToContextCancel(t *testing.T) {
 }
 
 func TestCRReflectorStopChanRespondsToGVKStop(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	gvkStopCh := make(chan struct{})
 	stopCh := newCRReflectorStopCh(ctx, gvkStopCh)
@@ -322,8 +327,7 @@ func TestCRReflectorStopChanRespondsToGVKStop(t *testing.T) {
 }
 
 func TestClusterScopedStoresNotDuplicatedPerNamespace(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	l, err := allowdenylist.New(map[string]struct{}{}, map[string]struct{}{})
 	if err != nil {
@@ -363,38 +367,82 @@ func TestBuilderSharedStateIsRaceFree(t *testing.T) {
 	var wg sync.WaitGroup
 
 	// Stand in for discovery registering factories for discovered CRDs.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < iterations; i++ {
+	wg.Go(func() {
+		for i := range iterations {
 			registerStore(fmt.Sprintf("testgroup/v1, Resource=test%d", i), func(*Builder) []cache.Store { return nil })
 		}
-	}()
+	})
 
 	// Stand in for discovery updating the enabled set.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < iterations; i++ {
+	wg.Go(func() {
+		for range iterations {
 			if err := b.WithEnabledResources([]string{"pods"}); err != nil {
 				t.Errorf("enabling resources: %v", err)
 				return
 			}
 		}
-	}()
+	})
 
 	// Stand in for the rebuild reading both.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < iterations; i++ {
+	wg.Go(func() {
+		for range iterations {
 			for _, name := range b.enabledResourcesSnapshot() {
 				lookupStore(name) //nolint:errcheck
 			}
 			availableResources()
 			resourceExists("pods")
 		}
-	}()
+	})
 
 	wg.Wait()
+}
+
+func TestReplaceEnabledCustomResources(t *testing.T) {
+	b := NewBuilder()
+	if err := b.WithEnabledResources([]string{"pods", "deployments"}); err != nil {
+		t.Fatal(err)
+	}
+
+	customA := "example.com/v1, Resource=foos"
+	customB := "example.com/v1, Resource=bars"
+	registerStore(customA, func(*Builder) []cache.Store { return nil })
+	registerStore(customB, func(*Builder) []cache.Store { return nil })
+	t.Cleanup(func() {
+		availableStoresMu.Lock()
+		delete(availableStores, customA)
+		delete(availableStores, customB)
+		availableStoresMu.Unlock()
+	})
+
+	if err := b.ReplaceEnabledCustomResources([]string{customA, customB}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(b.enabledResources, []string{"deployments", customB, customA, "pods"}) {
+		t.Fatalf("unexpected enabled resources after replace: %#v", b.enabledResources)
+	}
+
+	if err := b.ReplaceEnabledCustomResources([]string{customB}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(b.enabledResources, []string{"deployments", customB, "pods"}) {
+		t.Fatalf("expected removed custom resource to be dropped: %#v", b.enabledResources)
+	}
+}
+
+// The object limit of a store reports each dropped object in
+// kube_state_metrics_object_limit_dropped_total, labelled with the resource.
+func TestObjectLimitCountsDroppedObjects(t *testing.T) {
+	b := NewBuilder()
+	b.WithMetrics(prometheus.NewRegistry())
+
+	store := metricsstore.NewMetricsStore(nil, func(any) []metric.FamilyInterface { return nil }, b.objectLimitOption(&v1.Pod{}, 1))
+	for _, uid := range []string{"a", "b", "c"} {
+		if err := store.Add(&v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: types.UID(uid)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if got := testutil.ToFloat64(b.listWatchMetrics.ObjectsDropped.WithLabelValues("*v1.Pod")); got != 2 {
+		t.Fatalf("expected 2 dropped objects for *v1.Pod, got %v", got)
+	}
 }

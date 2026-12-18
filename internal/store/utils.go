@@ -18,11 +18,13 @@ package store
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/klog/v2"
@@ -35,10 +37,18 @@ import (
 )
 
 var (
-	invalidLabelCharRE    = regexp.MustCompile(`[^a-zA-Z0-9_]`)
-	matchAllCap           = regexp.MustCompile("([a-z0-9])([A-Z])")
 	conditionStatuses     = []v1.ConditionStatus{v1.ConditionTrue, v1.ConditionFalse, v1.ConditionUnknown}
 	allowListPatternCache sync.Map
+
+	// wildcardExcludedKeys are labels/annotations that full and partial
+	// wildcards in an allow list never match; they are only exposed when listed
+	// by their exact name. kubectl.kubernetes.io/last-applied-configuration holds
+	// a copy of the whole object as applied by client-side kubectl apply, which
+	// makes for a very large label value that changes on every apply and can
+	// contain the object's data.
+	wildcardExcludedKeys = map[string]struct{}{
+		"kubectl.kubernetes.io/last-applied-configuration": {},
+	}
 )
 
 func resourceVersionMetric(rv string) []*metric.Metric {
@@ -144,18 +154,101 @@ func labelName(prefix, labelName string) string {
 	return prefix + "_" + lintLabelName(SanitizeLabelName(labelName))
 }
 
+// isValidLabelChar reports whether c may appear in a Prometheus label name,
+// i.e. matches [a-zA-Z0-9_].
+func isValidLabelChar(c byte) bool {
+	return c == '_' ||
+		(c >= 'a' && c <= 'z') ||
+		(c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9')
+}
+
 // SanitizeLabelName replaces all invalid characters with an underscore.
+//
+// It is equivalent to replacing every match of [^a-zA-Z0-9_] with "_", but
+// runs a plain byte loop instead of the regexp engine: it is called for every
+// label and annotation of every object event, and the regexp version
+// dominated that path. When nothing needs replacing s is returned as is,
+// without allocating.
 func SanitizeLabelName(s string) string {
-	return invalidLabelCharRE.ReplaceAllString(s, "_")
+	i := 0
+	for i < len(s) && isValidLabelChar(s[i]) {
+		i++
+	}
+	if i == len(s) {
+		return s
+	}
+	// Replace per rune, not per byte, as the regexp did: a multi-byte
+	// character becomes a single underscore.
+	b := make([]byte, 0, len(s))
+	b = append(b, s[:i]...)
+	for i < len(s) {
+		_, width := utf8.DecodeRuneInString(s[i:])
+		if width == 1 && isValidLabelChar(s[i]) {
+			b = append(b, s[i])
+		} else {
+			b = append(b, '_')
+		}
+		i += width
+	}
+	return string(b)
 }
 
 func lintLabelName(s string) string {
 	return toSnakeCase(s)
 }
 
+// toSnakeCase inserts an underscore between a lower-case letter or digit and
+// a directly following upper-case letter, then lower-cases the result.
+//
+// It mirrors the regexp `([a-z0-9])([A-Z])` -> `${1}_${2}` it replaced,
+// including that regexp's non-overlapping matching: a match consumes both
+// characters and the scan resumes after them, so "aBC" becomes "a_bc", not
+// "a_b_c". Strings without upper-case letters, the common case for Kubernetes
+// label keys, are returned as is without allocating.
 func toSnakeCase(s string) string {
-	snake := matchAllCap.ReplaceAllString(s, "${1}_${2}")
-	return strings.ToLower(snake)
+	// First pass: find out whether anything changes and how many underscores
+	// get inserted, so the result is built in exactly one allocation.
+	hasUpper := false
+	inserts := 0
+	for i := 0; i < len(s); i++ {
+		if isUpper(s[i]) {
+			hasUpper = true
+		}
+		if i+1 < len(s) && isSnakeBoundaryStart(s[i]) && isUpper(s[i+1]) {
+			hasUpper = true
+			inserts++
+			i++
+		}
+	}
+	if !hasUpper {
+		return s
+	}
+
+	b := make([]byte, 0, len(s)+inserts)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if i+1 < len(s) && isSnakeBoundaryStart(c) && isUpper(s[i+1]) {
+			b = append(b, c, '_', s[i+1]+('a'-'A'))
+			i++
+			continue
+		}
+		if isUpper(c) {
+			c += 'a' - 'A'
+		}
+		b = append(b, c)
+	}
+	return string(b)
+}
+
+func isUpper(c byte) bool {
+	return c >= 'A' && c <= 'Z'
+}
+
+// isSnakeBoundaryStart reports whether c can be the first character of a
+// `([a-z0-9])([A-Z])` match.
+func isSnakeBoundaryStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
 }
 
 func labelConflictSuffix(label string, count int) string {
@@ -202,7 +295,7 @@ func createPrometheusLabelKeysValues(prefix string, allKubeData map[string]strin
 		// only the first label can be the wildcard label
 		if l == options.LabelWildcard {
 			if i == 0 {
-				return kubeMapToPrometheusLabels(prefix, allKubeData)
+				return kubeMapToPrometheusLabels(prefix, withoutWildcardExcludedKeys(allKubeData, allowList[1:]))
 			}
 			continue
 		}
@@ -221,6 +314,9 @@ func createPrometheusLabelKeysValues(prefix string, allKubeData map[string]strin
 			continue
 		}
 		for k, v := range allKubeData {
+			if _, excluded := wildcardExcludedKeys[k]; excluded {
+				continue
+			}
 			if re.MatchString(k) {
 				allowedKubeData[k] = v
 			}
@@ -228,6 +324,26 @@ func createPrometheusLabelKeysValues(prefix string, allKubeData map[string]strin
 	}
 
 	return kubeMapToPrometheusLabels(prefix, allowedKubeData)
+}
+
+// withoutWildcardExcludedKeys returns kubeData without the keys a wildcard never
+// matches, unless they are listed by their exact key in allowList. kubeData is
+// returned as is when no key has to be removed.
+func withoutWildcardExcludedKeys(kubeData map[string]string, allowList []string) map[string]string {
+	var drop []string
+	for k := range wildcardExcludedKeys {
+		if _, ok := kubeData[k]; ok && !slices.Contains(allowList, k) {
+			drop = append(drop, k)
+		}
+	}
+	if len(drop) == 0 {
+		return kubeData
+	}
+	filtered := maps.Clone(kubeData)
+	for _, k := range drop {
+		delete(filtered, k)
+	}
+	return filtered
 }
 
 // expandWildcard expands wildcards (*) to regular expressions, up to a limited number of wildcards
@@ -276,26 +392,18 @@ func cachedCompileAllowListPattern(pattern string) *regexp.Regexp {
 	return re
 }
 
-// mergeKeyValues merges label keys and values slice pairs into a single slice pair.
-// Arguments are passed as equal-length pairs of slices, where the first slice contains keys and second contains values.
-// Example: mergeKeyValues(keys1, values1, keys2, values2) => (keys1+keys2, values1+values2)
-func mergeKeyValues(keyValues ...[]string) (keys, values []string) {
+func mergeKeys(keys ...[]string) []string {
 	capacity := 0
-	for i := 0; i < len(keyValues); i += 2 {
-		capacity += len(keyValues[i])
+	for _, keySet := range keys {
+		capacity += len(keySet)
 	}
 
-	// Allocate one contiguous block, then split it up to keys and values zero'd slices.
-	keysValues := make([]string, 0, capacity*2)
-	keys = (keysValues[0:capacity:capacity])[:0]
-	values = (keysValues[capacity : capacity*2])[:0]
-
-	for i := 0; i+1 < len(keyValues); i += 2 {
-		keys = append(keys, keyValues[i]...)
-		values = append(values, keyValues[i+1]...)
+	mergedKeys := make([]string, 0, capacity)
+	for _, keySet := range keys {
+		mergedKeys = append(mergedKeys, keySet...)
 	}
 
-	return keys, values
+	return mergedKeys
 }
 
 // convertValueToFloat64 converts a resource.Quantity to a float64 and checks for a possible overflow in the value.
@@ -304,4 +412,32 @@ func convertValueToFloat64(q *resource.Quantity) float64 {
 		return float64(q.Value())
 	}
 	return float64(q.MilliValue()) / 1000
+}
+
+// seriesDeduper collects the metrics of one family, skipping any whose label
+// values were already added, so that an object never exports the same series
+// twice.
+type seriesDeduper struct {
+	labelKeys []string
+	seen      map[string]struct{}
+	metrics   []*metric.Metric
+}
+
+func newSeriesDeduper(labelKeys []string) *seriesDeduper {
+	return &seriesDeduper{labelKeys: labelKeys, seen: map[string]struct{}{}, metrics: []*metric.Metric{}}
+}
+
+// add appends a metric with value 1 for labelValues, unless one was already
+// added. labelValues must not be modified afterwards.
+func (d *seriesDeduper) add(labelValues []string) {
+	key := strings.Join(labelValues, "\x00")
+	if _, ok := d.seen[key]; ok {
+		return
+	}
+	d.seen[key] = struct{}{}
+	d.metrics = append(d.metrics, &metric.Metric{
+		LabelKeys:   d.labelKeys,
+		LabelValues: labelValues,
+		Value:       1,
+	})
 }

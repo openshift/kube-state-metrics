@@ -53,8 +53,7 @@ func (ms *MetricSet) String() string {
 // Set converts a comma-separated string of metrics into a slice and appends it to the MetricSet.
 func (ms *MetricSet) Set(value string) error {
 	s := *ms
-	metrics := strings.Split(value, ",")
-	for _, metric := range metrics {
+	for metric := range strings.SplitSeq(value, ",") {
 		metric = strings.TrimSpace(metric)
 		if len(metric) != 0 {
 			s[metric] = struct{}{}
@@ -90,8 +89,7 @@ func (r *ResourceSet) String() string {
 // Set converts a comma-separated string of resources into a slice and appends it to the ResourceSet.
 func (r *ResourceSet) Set(value string) error {
 	s := *r
-	cols := strings.Split(value, ",")
-	for _, col := range cols {
+	for col := range strings.SplitSeq(value, ",") {
 		col = strings.TrimSpace(col)
 		if len(col) != 0 {
 			s[col] = struct{}{}
@@ -188,8 +186,7 @@ func (n *NamespaceList) IsAllNamespaces() bool {
 
 // Set converts a comma-separated string of namespaces into a slice and appends it to the NamespaceList
 func (n *NamespaceList) Set(value string) error {
-	splitNamespaces := strings.Split(value, ",")
-	for _, ns := range splitNamespaces {
+	for ns := range strings.SplitSeq(value, ",") {
 		ns = strings.TrimSpace(ns)
 		if len(ns) != 0 {
 			*n = append(*n, ns)
@@ -245,60 +242,36 @@ type LabelsAllowList map[string][]string
 // resource=[k8s-label-name,another-k8s-label],another-resource[k8s-label]
 // Example: pods=[app.kubernetes.io/component,app],resource=[blah]
 func (l *LabelsAllowList) Set(value string) error {
-	// Taken from text/scanner EOF constant.
-	const EOF = -1
-	var (
-		m            = make(map[string][]string, len(*l))
-		previous     rune
-		next         rune
-		firstWordPos int
-		name         string
-	)
-	firstWordPos = 0
-
-	for i, v := range value {
-		if i+1 == len(value) {
-			next = EOF
-		} else {
-			next = []rune(value)[i+1]
+	m := make(map[string][]string, len(*l))
+	for rest := value; rest != ""; {
+		name, after, ok := strings.Cut(rest, "=[")
+		if !ok {
+			return errLabelsAllowListFormat
 		}
-		if i-1 >= 0 {
-			previous = []rune(value)[i-1]
-		} else {
-			previous = v
+		labels, after, ok := strings.Cut(after, "]")
+		if !ok {
+			return errLabelsAllowListFormat
 		}
-
-		switch v {
-		case '=':
-			if previous == ',' || next != '[' {
-				return errLabelsAllowListFormat
+		name = strings.TrimSpace(name)
+		if name == "" || strings.ContainsAny(name, "[],=") || strings.ContainsAny(labels, "[=") {
+			return errLabelsAllowListFormat
+		}
+		m[name] = []string{}
+		if strings.TrimSpace(labels) != "" {
+			for label := range strings.SplitSeq(labels, ",") {
+				label = strings.TrimSpace(label)
+				if label == "" {
+					return errLabelsAllowListFormat
+				}
+				m[name] = append(m[name], label)
 			}
-			name = strings.TrimSpace(string(([]rune(value)[firstWordPos:i])))
-			m[name] = []string{}
-			firstWordPos = i + 1
-		case '[':
-			if previous != '=' {
-				return errLabelsAllowListFormat
-			}
-			firstWordPos = i + 1
-		case ']':
-			// if after metric group, has char not comma or end.
-			if next != EOF && next != ',' {
-				return errLabelsAllowListFormat
-			}
-			if previous != '[' {
-				m[name] = append(m[name], strings.TrimSpace(string(([]rune(value)[firstWordPos:i]))))
-			}
-			firstWordPos = i + 1
-		case ',':
-			// if starts or ends with comma
-			if previous == v || next == EOF || next == ']' {
-				return errLabelsAllowListFormat
-			}
-			if previous != ']' {
-				m[name] = append(m[name], strings.TrimSpace(string(([]rune(value)[firstWordPos:i]))))
-			}
-			firstWordPos = i + 1
+		}
+		if after == "" {
+			break
+		}
+		// Another resource has to follow a comma.
+		if rest, ok = strings.CutPrefix(after, ","); !ok || rest == "" {
+			return errLabelsAllowListFormat
 		}
 	}
 

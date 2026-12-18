@@ -18,6 +18,7 @@ package store
 
 import (
 	"context"
+	"strings"
 
 	basemetrics "k8s.io/component-base/metrics"
 
@@ -40,14 +41,23 @@ var (
 	descPersistentVolumeClaimLabelsDefaultLabels = []string{"namespace", "persistentvolumeclaim"}
 )
 
+func wrapPersistentVolumeClaimDefaultLabels(labels []string) []string {
+	return mergeKeys(descPersistentVolumeClaimLabelsDefaultLabels, labels)
+}
+
 func persistentVolumeClaimMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generator.FamilyGenerator {
+	infoLabelKeys := []string{"storageclass", "volumename", "volumemode"}
+	statusPhaseLabelKeys := []string{"phase"}
+	accessModeLabelKeys := []string{"access_mode"}
+
 	return []generator.FamilyGenerator{
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			descPersistentVolumeClaimLabelsName,
 			descPersistentVolumeClaimLabelsHelp,
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapPersistentVolumeClaimDefaultLabels([]string{"label_PERSISTENTVOLUMECLAIM_LABEL"}),
 			wrapPersistentVolumeClaimFunc(func(p *v1.PersistentVolumeClaim) *metric.Family {
 				if len(allowLabelsList) == 0 {
 					return &metric.Family{}
@@ -86,12 +96,13 @@ func persistentVolumeClaimMetricFamilies(allowAnnotationsList, allowLabelsList [
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_persistentvolumeclaim_info",
 			"Information about persistent volume claim.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapPersistentVolumeClaimDefaultLabels(infoLabelKeys),
 			wrapPersistentVolumeClaimFunc(func(p *v1.PersistentVolumeClaim) *metric.Family {
 				storageClassName := getPersistentVolumeClaimClass(p)
 				volumeName := p.Spec.VolumeName
@@ -104,7 +115,7 @@ func persistentVolumeClaimMetricFamilies(allowAnnotationsList, allowLabelsList [
 				return &metric.Family{
 					Metrics: []*metric.Metric{
 						{
-							LabelKeys:   []string{"storageclass", "volumename", "volumemode"},
+							LabelKeys:   infoLabelKeys,
 							LabelValues: []string{storageClassName, volumeName, volumeMode},
 							Value:       1,
 						},
@@ -113,11 +124,102 @@ func persistentVolumeClaimMetricFamilies(allowAnnotationsList, allowLabelsList [
 			}),
 		),
 		*generator.NewFamilyGeneratorWithStability(
+			"kube_persistentvolumeclaim_volume_attributes_class",
+			"The name of the VolumeAttributesClass requested by the persistent volume claim.",
+			metric.Gauge,
+			basemetrics.ALPHA,
+			"",
+			wrapPersistentVolumeClaimFunc(func(p *v1.PersistentVolumeClaim) *metric.Family {
+				if p.Spec.VolumeAttributesClassName == nil {
+					return &metric.Family{
+						Metrics: []*metric.Metric{},
+					}
+				}
+
+				return &metric.Family{
+					Metrics: []*metric.Metric{
+						{
+							LabelKeys:   []string{"volume_attributes_class"},
+							LabelValues: []string{*p.Spec.VolumeAttributesClassName},
+							Value:       1,
+						},
+					},
+				}
+			}),
+		),
+		*generator.NewFamilyGeneratorWithStability(
+			"kube_persistentvolumeclaim_status_current_volume_attributes_class",
+			"The current VolumeAttributesClass applied to the persistent volume claim, as reported by the CSI driver.",
+			metric.Gauge,
+			basemetrics.ALPHA,
+			"",
+			wrapPersistentVolumeClaimFunc(func(p *v1.PersistentVolumeClaim) *metric.Family {
+				if p.Status.CurrentVolumeAttributesClassName == nil {
+					return &metric.Family{
+						Metrics: []*metric.Metric{},
+					}
+				}
+
+				return &metric.Family{
+					Metrics: []*metric.Metric{
+						{
+							LabelKeys:   []string{"volume_attributes_class"},
+							LabelValues: []string{*p.Status.CurrentVolumeAttributesClassName},
+							Value:       1,
+						},
+					},
+				}
+			}),
+		),
+		*generator.NewFamilyGeneratorWithStability(
+			"kube_persistentvolumeclaim_status_modify_volume_status",
+			"Information about the status of an in-progress ModifyVolume operation on the persistent volume claim.",
+			metric.Gauge,
+			basemetrics.ALPHA,
+			"",
+			wrapPersistentVolumeClaimFunc(func(p *v1.PersistentVolumeClaim) *metric.Family {
+				modifyVolumeStatus := p.Status.ModifyVolumeStatus
+
+				if modifyVolumeStatus == nil {
+					return &metric.Family{
+						Metrics: []*metric.Metric{},
+					}
+				}
+
+				status := modifyVolumeStatus.Status
+				targetVolumeAttributesClass := modifyVolumeStatus.TargetVolumeAttributesClassName
+
+				ms := []*metric.Metric{
+					{
+						LabelValues: []string{string(v1.PersistentVolumeClaimModifyVolumePending), targetVolumeAttributesClass},
+						Value:       boolFloat64(status == v1.PersistentVolumeClaimModifyVolumePending),
+					},
+					{
+						LabelValues: []string{string(v1.PersistentVolumeClaimModifyVolumeInProgress), targetVolumeAttributesClass},
+						Value:       boolFloat64(status == v1.PersistentVolumeClaimModifyVolumeInProgress),
+					},
+					{
+						LabelValues: []string{string(v1.PersistentVolumeClaimModifyVolumeInfeasible), targetVolumeAttributesClass},
+						Value:       boolFloat64(status == v1.PersistentVolumeClaimModifyVolumeInfeasible),
+					},
+				}
+
+				for _, m := range ms {
+					m.LabelKeys = []string{"status", "target_volume_attributes_class"}
+				}
+
+				return &metric.Family{
+					Metrics: ms,
+				}
+			}),
+		),
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_persistentvolumeclaim_status_phase",
 			"The phase the persistent volume claim is currently in.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapPersistentVolumeClaimDefaultLabels(statusPhaseLabelKeys),
 			wrapPersistentVolumeClaimFunc(func(p *v1.PersistentVolumeClaim) *metric.Family {
 				phase := p.Status.Phase
 
@@ -144,7 +246,7 @@ func persistentVolumeClaimMetricFamilies(allowAnnotationsList, allowLabelsList [
 				}
 
 				for _, m := range ms {
-					m.LabelKeys = []string{"phase"}
+					m.LabelKeys = statusPhaseLabelKeys
 				}
 
 				return &metric.Family{
@@ -152,12 +254,13 @@ func persistentVolumeClaimMetricFamilies(allowAnnotationsList, allowLabelsList [
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_persistentvolumeclaim_resource_requests_storage_bytes",
 			"The capacity of storage requested by the persistent volume claim.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapPersistentVolumeClaimDefaultLabels(nil),
 			wrapPersistentVolumeClaimFunc(func(p *v1.PersistentVolumeClaim) *metric.Family {
 				ms := []*metric.Metric{}
 
@@ -172,18 +275,19 @@ func persistentVolumeClaimMetricFamilies(allowAnnotationsList, allowLabelsList [
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_persistentvolumeclaim_access_mode",
 			"The access mode(s) specified by the persistent volume claim.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapPersistentVolumeClaimDefaultLabels(accessModeLabelKeys),
 			wrapPersistentVolumeClaimFunc(func(p *v1.PersistentVolumeClaim) *metric.Family {
 				ms := make([]*metric.Metric, len(p.Spec.AccessModes))
 
 				for i, mode := range p.Spec.AccessModes {
 					ms[i] = &metric.Metric{
-						LabelKeys:   []string{"access_mode"},
+						LabelKeys:   accessModeLabelKeys,
 						LabelValues: []string{string(mode)},
 						Value:       1,
 					}
@@ -214,6 +318,32 @@ func persistentVolumeClaimMetricFamilies(allowAnnotationsList, allowLabelsList [
 
 						ms[i*len(conditionStatuses)+j] = metric
 					}
+				}
+
+				return &metric.Family{
+					Metrics: ms,
+				}
+			}),
+		),
+		*generator.NewFamilyGeneratorWithStability(
+			"kube_persistentvolumeclaim_status_condition_last_transition_timestamp_seconds",
+			"Unix timestamp of last transition of a persistent volume claim condition.",
+			metric.Gauge,
+			basemetrics.ALPHA,
+			"",
+			wrapPersistentVolumeClaimFunc(func(p *v1.PersistentVolumeClaim) *metric.Family {
+				ms := make([]*metric.Metric, 0, len(p.Status.Conditions))
+
+				for _, c := range p.Status.Conditions {
+					if c.LastTransitionTime.IsZero() {
+						continue
+					}
+
+					ms = append(ms, &metric.Metric{
+						LabelKeys:   []string{"condition", "status"},
+						LabelValues: []string{string(c.Type), strings.ToLower(string(c.Status))},
+						Value:       float64(c.LastTransitionTime.Unix()),
+					})
 				}
 
 				return &metric.Family{
@@ -268,15 +398,13 @@ func persistentVolumeClaimMetricFamilies(allowAnnotationsList, allowLabelsList [
 	}
 }
 
-func wrapPersistentVolumeClaimFunc(f func(*v1.PersistentVolumeClaim) *metric.Family) func(interface{}) *metric.Family {
-	return func(obj interface{}) *metric.Family {
+func wrapPersistentVolumeClaimFunc(f func(*v1.PersistentVolumeClaim) *metric.Family) func(any) *metric.Family {
+	return func(obj any) *metric.Family {
 		persistentVolumeClaim := obj.(*v1.PersistentVolumeClaim)
 
 		metricFamily := f(persistentVolumeClaim)
 
-		for _, m := range metricFamily.Metrics {
-			m.LabelKeys, m.LabelValues = mergeKeyValues(descPersistentVolumeClaimLabelsDefaultLabels, []string{persistentVolumeClaim.Namespace, persistentVolumeClaim.Name}, m.LabelKeys, m.LabelValues)
-		}
+		metricFamily.SetDefaultLabels(descPersistentVolumeClaimLabelsDefaultLabels, persistentVolumeClaim.Namespace, persistentVolumeClaim.Name)
 
 		return metricFamily
 	}

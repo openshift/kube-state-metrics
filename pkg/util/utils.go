@@ -17,12 +17,14 @@ limitations under the License.
 package util
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -53,7 +55,14 @@ func buildConfig(apiserver string, kubeconfig string) (*rest.Config, error) {
 }
 
 // CreateKubeClient creates a Kubernetes clientset and a custom resource clientset.
+// It is equivalent to CreateKubeClientWithContext with context.Background().
 func CreateKubeClient(apiserver string, kubeconfig string) (clientset.Interface, error) {
+	return CreateKubeClientWithContext(context.Background(), apiserver, kubeconfig)
+}
+
+// CreateKubeClientWithContext creates a Kubernetes client and checks that the API server is
+// reachable. Cancelling ctx aborts the API server version request.
+func CreateKubeClientWithContext(ctx context.Context, apiserver string, kubeconfig string) (clientset.Interface, error) {
 	config, err := buildConfig(apiserver, kubeconfig)
 	if err != nil {
 		return nil, err
@@ -68,7 +77,7 @@ func CreateKubeClient(apiserver string, kubeconfig string) (clientset.Interface,
 	// can't reach the server, making debugging hard. This makes it easier to
 	// figure out if apiserver is configured incorrectly.
 	klog.InfoS("Tested communication with server")
-	v, err := kubeClient.Discovery().ServerVersion()
+	v, err := discovery.ToDiscoveryInterfaceWithContext(kubeClient.Discovery()).ServerVersionWithContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("error while trying to communicate with apiserver: %w", err)
 	}
@@ -79,13 +88,13 @@ func CreateKubeClient(apiserver string, kubeconfig string) (clientset.Interface,
 }
 
 // CreateCustomResourceClients creates a custom resource clientset.
-func CreateCustomResourceClients(apiserver string, kubeconfig string, factories ...customresource.RegistryFactory) (map[string]interface{}, error) {
+func CreateCustomResourceClients(apiserver string, kubeconfig string, factories ...customresource.RegistryFactory) (map[string]any, error) {
 	// Not relying on memoized clients here because the factories are subject to change.
 	config, err := buildConfig(apiserver, kubeconfig)
 	if err != nil {
 		return nil, err
 	}
-	customResourceClients := make(map[string]interface{}, len(factories))
+	customResourceClients := make(map[string]any, len(factories))
 	for _, f := range factories {
 		customResourceClient, err := f.CreateClient(config)
 		if err != nil {
@@ -107,7 +116,7 @@ func CreateCustomResourceClients(apiserver string, kubeconfig string, factories 
 }
 
 // GVRFromType returns the GroupVersionResource for a given type.
-func GVRFromType(resourceName string, expectedType interface{}) (*schema.GroupVersionResource, error) {
+func GVRFromType(resourceName string, expectedType any) (*schema.GroupVersionResource, error) {
 	if _, ok := expectedType.(*testUnstructuredMock.Foo); ok {
 		// testUnstructuredMock.Foo is a mock type for testing
 		return nil, nil

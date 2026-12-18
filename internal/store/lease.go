@@ -102,15 +102,13 @@ var (
 	}
 )
 
-func wrapLeaseFunc(f func(*coordinationv1.Lease) *metric.Family) func(interface{}) *metric.Family {
-	return func(obj interface{}) *metric.Family {
+func wrapLeaseFunc(f func(*coordinationv1.Lease) *metric.Family) func(any) *metric.Family {
+	return func(obj any) *metric.Family {
 		lease := obj.(*coordinationv1.Lease)
 
 		metricFamily := f(lease)
 
-		for _, m := range metricFamily.Metrics {
-			m.LabelKeys, m.LabelValues = mergeKeyValues(descLeaseLabelsDefaultLabels, []string{lease.Name}, m.LabelKeys, m.LabelValues)
-		}
+		metricFamily.SetDefaultLabels(descLeaseLabelsDefaultLabels, lease.Name)
 
 		return metricFamily
 	}

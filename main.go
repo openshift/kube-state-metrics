@@ -31,11 +31,12 @@ func main() {
 		internal.RunKubeStateMetricsWrapper(opts)
 	}
 	opts.AddFlags(cmd)
+	// Parse only returns on error or shutdown; options are validated in PreRunE.
 	if err := opts.Parse(); err != nil {
+		klog.ErrorS(err, "Running kube-state-metrics failed")
 		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
 	}
-	if err := opts.Validate(); err != nil {
-		klog.ErrorS(err, "Validating options error")
-		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
-	}
+	// A graceful shutdown returns from main, which does not flush buffered
+	// log output, such as with --log_file.
+	klog.Flush()
 }

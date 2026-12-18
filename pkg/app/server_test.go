@@ -19,6 +19,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -34,6 +35,7 @@ import (
 
 	"k8s.io/kube-state-metrics/v2/pkg/optin"
 
+	"github.com/KimMachineGun/automemlimit/memlimit"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/exporter-toolkit/web"
 	v1 "k8s.io/api/core/v1"
@@ -123,7 +125,7 @@ func BenchmarkKubeStateMetrics(b *testing.B) {
 	b.Run("MakeRequests", func(b *testing.B) {
 		var accumulatedContentLength int
 
-		for i := 0; i < requestCount; i++ {
+		for range requestCount {
 			w := httptest.NewRecorder()
 			handler.ServeHTTP(w, req)
 
@@ -158,8 +160,7 @@ func TestFullScrapeCycle(t *testing.T) {
 		t.Fatalf("failed to insert sample pod %v", err.Error())
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	reg := prometheus.NewRegistry()
 	builder := store.NewBuilder()
 	builder.WithMetrics(reg)
@@ -249,7 +250,7 @@ func TestFullScrapeCycle(t *testing.T) {
 # HELP kube_pod_labels [STABLE] Kubernetes labels converted to Prometheus labels.
 # HELP kube_pod_overhead_cpu_cores The pod overhead in regards to cpu cores associated with running a pod.
 # HELP kube_pod_overhead_memory_bytes The pod overhead in regards to memory associated with running a pod.
-# HELP kube_pod_resourceclaim_info Information about a DRA ResourceClaim referenced by a pod, one series per pod.spec.resourceClaims entry; claim_name is the pod-local reference and resourceclaim_name is the resolved ResourceClaim object name.
+# HELP kube_pod_resourceclaim_info Information about a DRA ResourceClaim referenced by a pod, one series per pod.spec.resourceClaims entry; claim_name is the pod-local reference and resourceclaim is the resolved ResourceClaim object name.
 # HELP kube_pod_runtimeclass_name_info The runtimeclass associated with the pod.
 # HELP kube_pod_scheduler The scheduler for a pod.
 # HELP kube_pod_service_account The service account for a pod.
@@ -393,7 +394,7 @@ kube_pod_status_phase{namespace="default",pod="pod0",uid="abc-0",phase="Unknown"
 		t.Fatalf("expected different output length, expected \n\n%s\n\ngot\n\n%s", expected, strings.Join(gotFiltered, "\n"))
 	}
 
-	for i := 0; i < len(expectedSplit); i++ {
+	for i := range expectedSplit {
 		if expectedSplit[i] != gotFiltered[i] {
 			t.Fatalf("expected:\n\n%v\n, but got:\n\n%v", expectedSplit[i], gotFiltered[i])
 		}
@@ -441,7 +442,7 @@ kube_state_metrics_total_shards 1
 		t.Fatalf("expected different output length, expected \n\n%s\n\ngot\n\n%s", expected2, strings.Join(gotFiltered2, "\n"))
 	}
 
-	for i := 0; i < len(expectedSplit2); i++ {
+	for i := range expectedSplit2 {
 		if expectedSplit2[i] != gotFiltered2[i] {
 			t.Fatalf("expected:\n\n%v\n, but got:\n\n%v", expectedSplit2[i], gotFiltered2[i])
 		}
@@ -507,15 +508,14 @@ func TestShardingEquivalenceScrapeCycle(t *testing.T) {
 
 	kubeClient := fake.NewSimpleClientset()
 
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		err := pod(kubeClient, i)
 		if err != nil {
 			t.Fatalf("failed to insert sample pod %v", err.Error())
 		}
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	l, err := allowdenylist.New(map[string]struct{}{}, map[string]struct{}{})
 	if err != nil {
 		t.Fatal(err)
@@ -678,7 +678,7 @@ func TestCustomResourceExtension(t *testing.T) {
 	kubeClient := fake.NewSimpleClientset()
 	factories := []customresource.RegistryFactory{new(fooFactory)}
 	resources := options.DefaultResources.AsSlice()
-	customResourceClients := make(map[string]interface{}, len(factories))
+	customResourceClients := make(map[string]any, len(factories))
 	// enable custom resource
 	for _, f := range factories {
 		resources = append(resources, f.Name())
@@ -689,8 +689,7 @@ func TestCustomResourceExtension(t *testing.T) {
 		customResourceClients[f.Name()] = customResourceClient
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	reg := prometheus.NewRegistry()
 	builder := store.NewBuilder()
@@ -784,7 +783,7 @@ kube_foo_status_replicas_available{namespace="default",foo="foo9"} 9
 		t.Fatalf("expected different output length, expected \n\n%s\n\ngot\n\n%s", expected, strings.Join(gotFiltered, "\n"))
 	}
 
-	for i := 0; i < len(expectedSplit); i++ {
+	for i := range expectedSplit {
 		if expectedSplit[i] != gotFiltered[i] {
 			t.Fatalf("expected:\n\n%v\n, but got:\n\n%v", expectedSplit[i], gotFiltered[i])
 		}
@@ -799,7 +798,7 @@ func injectFixtures(client *fake.Clientset, multiplier int) error {
 	}
 
 	for _, c := range creators {
-		for i := 0; i < multiplier; i++ {
+		for i := range multiplier {
 			err := c(client, i)
 
 			if err != nil {
@@ -815,11 +814,9 @@ func configMap(client *fake.Clientset, index int) error {
 	i := strconv.Itoa(index)
 
 	configMap := v1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "configmap" + i,
-			ResourceVersion: "123456",
-			UID:             types.UID("abc-" + i),
-		},
+		Name:            "configmap" + i,
+		ResourceVersion: "123456",
+		UID:             types.UID("abc-" + i),
 	}
 	_, err := client.CoreV1().ConfigMaps(metav1.NamespaceDefault).Create(context.TODO(), &configMap, metav1.CreateOptions{})
 	return err
@@ -829,11 +826,9 @@ func service(client *fake.Clientset, index int) error {
 	i := strconv.Itoa(index)
 
 	service := v1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "service" + i,
-			ResourceVersion: "123456",
-			UID:             types.UID("abc-" + i),
-		},
+		Name:            "service" + i,
+		ResourceVersion: "123456",
+		UID:             types.UID("abc-" + i),
 	}
 	_, err := client.CoreV1().Services(metav1.NamespaceDefault).Create(context.TODO(), &service, metav1.CreateOptions{})
 	return err
@@ -843,12 +838,10 @@ func pod(client *fake.Clientset, index int) error {
 	i := strconv.Itoa(index)
 
 	pod := v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "pod" + i,
-			CreationTimestamp: metav1.Time{Time: time.Unix(1500000000, 0)},
-			Namespace:         "default",
-			UID:               types.UID("abc-" + i),
-		},
+		Name:              "pod" + i,
+		CreationTimestamp: metav1.Time{Time: time.Unix(1500000000, 0)},
+		Namespace:         "default",
+		UID:               types.UID("abc-" + i),
 		Spec: v1.PodSpec{
 			SchedulerName: "scheduler1",
 			RestartPolicy: v1.RestartPolicyAlways,
@@ -934,11 +927,9 @@ func foo(client *samplefake.Clientset, index int) error {
 	desiredReplicas := int32(index) //nolint:gosec
 
 	foo := samplev1alpha1.Foo{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "foo" + i,
-			CreationTimestamp: metav1.Time{Time: time.Unix(1500000000, 0)},
-			UID:               types.UID("abc-" + i),
-		},
+		Name:              "foo" + i,
+		CreationTimestamp: metav1.Time{Time: time.Unix(1500000000, 0)},
+		UID:               types.UID("abc-" + i),
 		Spec: samplev1alpha1.FooSpec{
 			DeploymentName: "foo" + i,
 			Replicas:       &desiredReplicas,
@@ -963,9 +954,9 @@ func (f *fooFactory) Name() string {
 }
 
 // CreateClient use fake client set to establish 10 foos.
-func (f *fooFactory) CreateClient(_ *rest.Config) (interface{}, error) {
+func (f *fooFactory) CreateClient(_ *rest.Config) (any, error) {
 	fooClient := samplefake.NewSimpleClientset()
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		err := foo(fooClient, i)
 		if err != nil {
 			return nil, fmt.Errorf("failed to insert sample pod %v", err)
@@ -1011,8 +1002,8 @@ func (f *fooFactory) MetricFamilyGenerators() []generator.FamilyGenerator {
 	}
 }
 
-func wrapFooFunc(f func(*samplev1alpha1.Foo) *metric.Family) func(interface{}) *metric.Family {
-	return func(obj interface{}) *metric.Family {
+func wrapFooFunc(f func(*samplev1alpha1.Foo) *metric.Family) func(any) *metric.Family {
+	return func(obj any) *metric.Family {
 		foo := obj.(*samplev1alpha1.Foo)
 
 		metricFamily := f(foo)
@@ -1026,11 +1017,11 @@ func wrapFooFunc(f func(*samplev1alpha1.Foo) *metric.Family) func(interface{}) *
 	}
 }
 
-func (f *fooFactory) ExpectedType() interface{} {
+func (f *fooFactory) ExpectedType() any {
 	return &samplev1alpha1.Foo{}
 }
 
-func (f *fooFactory) ListWatch(customResourceClient interface{}, ns string, fieldSelector string) cache.ListerWatcher {
+func (f *fooFactory) ListWatch(customResourceClient any, ns string, fieldSelector string) cache.ListerWatcher {
 	client := customResourceClient.(*samplefake.Clientset)
 	return &cache.ListWatch{
 		ListFunc: func(opts metav1.ListOptions) (runtime.Object, error) {
@@ -1201,6 +1192,25 @@ func TestConfigureResourcesAndMetrics_InvalidYAML(t *testing.T) {
 	}
 }
 
+// TestRunKubeStateMetricsMalformedConfigReturnsError verifies that a run given
+// a malformed config file returns an error instead of starting or waiting for
+// a reload that only the wrapper can trigger.
+func TestRunKubeStateMetricsMalformedConfigReturnsError(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(configPath, []byte("invalid: [unclosed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts := options.NewOptions()
+	opts.Config = configPath
+	// Continuing startup would fail here, so reaching it surfaces as an error.
+	opts.Kubeconfig = filepath.Join(t.TempDir(), "missing-kubeconfig")
+
+	err := RunKubeStateMetrics(t.Context(), opts)
+	if err == nil || !strings.Contains(err.Error(), "failed to decode options config file") {
+		t.Fatalf("expected the config file decode error, got: %v", err)
+	}
+}
+
 func TestResolveCustomResourceConfig(t *testing.T) {
 	validCRSConfig := `
 kind: CustomResourceStateMetrics
@@ -1313,4 +1323,178 @@ spec:
 			t.Fatal("expected nil decoder on error")
 		}
 	})
+}
+
+// TestConfigReloadStartsFromBaseline mirrors internal/wrapper.go: every run
+// gets a fresh clone of the command line options, so keys removed from the
+// config file on reload fall back to their command line values.
+func TestConfigReloadStartsFromBaseline(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.yaml")
+	writeConfig := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(cfg, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	base := options.NewOptions()
+	base.Config = cfg
+	// A missing kubeconfig makes the run return right after the config merge.
+	base.Kubeconfig = filepath.Join(dir, "missing-kubeconfig")
+	base.TotalShards = 1
+
+	writeConfig("annotations_allow_list:\n  secrets: [\"*\"]\nnamespaces: [team-a]\ncustom_resource_state_config_file: " + filepath.Join(dir, "crs.yaml") + "\n")
+	first := base.Clone()
+	_ = RunKubeStateMetricsWrapper(context.Background(), first)
+	if len(first.AnnotationsAllowList["secrets"]) != 1 || !slices.Equal(first.Namespaces, []string{"team-a"}) {
+		t.Fatalf("expected config values to be applied, got annotations=%v namespaces=%v", first.AnnotationsAllowList, first.Namespaces)
+	}
+	if first.CustomResourceConfigFile != filepath.Join(dir, "crs.yaml") {
+		t.Fatalf("expected custom_resource_state_config_file to be applied, got %q", first.CustomResourceConfigFile)
+	}
+
+	writeConfig("enable_gzip_encoding: true\n")
+	second := base.Clone()
+	_ = RunKubeStateMetricsWrapper(context.Background(), second)
+	if len(second.AnnotationsAllowList) != 0 || len(second.Namespaces) != 0 || second.CustomResourceConfigFile != "" {
+		t.Fatalf("expected removed keys to fall back to command line values, got annotations=%v namespaces=%v crs=%q", second.AnnotationsAllowList, second.Namespaces, second.CustomResourceConfigFile)
+	}
+	if len(base.AnnotationsAllowList) != 0 || len(base.Namespaces) != 0 {
+		t.Fatalf("baseline options were modified: annotations=%v namespaces=%v", base.AnnotationsAllowList, base.Namespaces)
+	}
+}
+
+func TestCgroupLimitWithFallback(t *testing.T) {
+	errRead := errors.New("read failed")
+	type result struct {
+		limit uint64
+		err   error
+	}
+	// Each step is one provider call, as at startup and then on every refresh.
+	steps := []struct {
+		name   string
+		cgroup result
+		want   result
+	}{
+		{name: "error before any cgroup limit falls back", cgroup: result{err: errRead}, want: result{limit: 1000}},
+		{name: "cgroup limit is used", cgroup: result{limit: 100}, want: result{limit: 100}},
+		{name: "error after a cgroup limit is returned", cgroup: result{err: errRead}, want: result{err: errRead}},
+		{name: "no cgroup limit falls back", cgroup: result{err: memlimit.ErrNoLimit}, want: result{limit: 1000}},
+	}
+
+	var cgroup result
+	provider := cgroupLimitWithFallback(
+		func() (uint64, error) { return cgroup.limit, cgroup.err },
+		func() (uint64, error) { return 1000, nil },
+	)
+	for _, s := range steps {
+		cgroup = s.cgroup
+		limit, err := provider()
+		if limit != s.want.limit || !errors.Is(err, s.want.err) {
+			t.Fatalf("%s: got (%d, %v), want (%d, %v)", s.name, limit, err, s.want.limit, s.want.err)
+		}
+	}
+}
+
+func TestShutdownDelaySkippedOnReload(t *testing.T) {
+	const delay = 5 * time.Second
+
+	running, stop := context.WithCancel(context.Background())
+	defer stop()
+	terminated, terminate := context.WithCancel(context.Background())
+	terminate()
+	reloaded, reload := context.WithCancelCause(context.Background())
+	reload(ErrConfigReload)
+	wrapped, cancelWrapped := context.WithCancelCause(context.Background())
+	cancelWrapped(fmt.Errorf("restart: %w", ErrConfigReload))
+
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		want time.Duration
+	}{
+		{"running", running, delay},
+		{"terminated", terminated, delay},
+		{"reloaded", reloaded, 0},
+		{"reload cause wrapped", wrapped, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shutdownDelay(tc.ctx, delay); got != tc.want {
+				t.Fatalf("shutdownDelay() = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunWithConfigFileIgnoresTheFileOnDisk(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.yaml")
+	// The file changed to an invalid one after the reload checked it.
+	if err := os.WriteFile(cfg, []byte("port: [\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	base := options.NewOptions()
+	base.Config = cfg
+	// A missing kubeconfig makes the run return right after the config merge.
+	base.Kubeconfig = filepath.Join(dir, "missing-kubeconfig")
+	base.TotalShards = 1
+
+	// Reading the invalid file would make the run fail.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	opts := base.Clone()
+	_ = RunKubeStateMetricsWrapper(ctx, opts, WithOptionsConfigFile([]byte("namespaces: [team-a]\n")))
+	if !slices.Equal(opts.Namespaces, []string{"team-a"}) {
+		t.Fatalf("expected the given config file contents to be applied, got namespaces=%v", opts.Namespaces)
+	}
+
+	opts = base.Clone()
+	_ = RunKubeStateMetricsWrapper(ctx, opts, WithOptionsConfigFile(nil))
+	if ctx.Err() != nil || len(opts.Namespaces) != 0 {
+		t.Fatalf("expected a run without config file contents to start without the file, got namespaces=%v ctx=%v", opts.Namespaces, ctx.Err())
+	}
+
+	// Contents given without a file name are applied too, rather than
+	// silently dropped.
+	opts = base.Clone()
+	opts.Config = ""
+	_ = RunKubeStateMetricsWrapper(ctx, opts, WithOptionsConfigFile([]byte("namespaces: [team-b]\n")))
+	if !slices.Equal(opts.Namespaces, []string{"team-b"}) {
+		t.Fatalf("expected config file contents given without a file name to be applied, got namespaces=%v", opts.Namespaces)
+	}
+}
+
+// The run reports in once it has set the options config file status.
+func TestRunReportsConfigStatus(t *testing.T) {
+	dir := t.TempDir()
+	base := options.NewOptions()
+	base.Config = filepath.Join(dir, "config.yaml")
+	// A missing kubeconfig makes the run return right after the config merge.
+	base.Kubeconfig = filepath.Join(dir, "missing-kubeconfig")
+	base.TotalShards = 1
+
+	for _, tc := range []struct {
+		name     string
+		contents []byte
+	}{
+		{name: "valid", contents: []byte("namespaces: [team-a]\n")},
+		{name: "missing", contents: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			reported := false
+			// The missing kubeconfig makes the run return right after it reports.
+			_ = RunKubeStateMetricsWrapper(ctx, base.Clone(), WithOptionsConfigFile(tc.contents), WithConfigReloadReporter(func(reportRejected func()) {
+				reported = true
+				reportRejected()
+			}))
+			if !reported {
+				t.Fatal("expected the run to report its config status")
+			}
+		})
+	}
 }

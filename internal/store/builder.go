@@ -38,6 +38,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	resourcev1 "k8s.io/api/resource/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	clientset "k8s.io/client-go/kubernetes"
@@ -70,7 +71,7 @@ type Builder struct {
 	kubeClient                    clientset.Interface
 	ctx                           context.Context
 	familyGeneratorFilter         generator.FamilyGeneratorFilter
-	customResourceClients         map[string]interface{}
+	customResourceClients         map[string]any
 	listWatchMetrics              *watch.ListWatchMetrics
 	shardingMetrics               *sharding.Metrics
 	buildStoresFunc               ksmtypes.BuildStoresFunc
@@ -90,6 +91,7 @@ type Builder struct {
 	shard              int32
 	useAPIServerCache  bool
 	objectLimit        int64
+	memoryReleaser     *memoryReleaser
 
 	GetGVKStopChan func(gvk string) chan struct{}
 }
@@ -132,6 +134,36 @@ func (b *Builder) WithEnabledResources(r []string) error {
 	return nil
 }
 
+// ReplaceEnabledCustomResources enables exactly the given discovered custom
+// resources while preserving built-in enabled resource names.
+func (b *Builder) ReplaceEnabledCustomResources(r []string) error {
+	for _, resource := range r {
+		if !resourceExists(resource) {
+			return fmt.Errorf("resource %s does not exist. Available resources: %s", resource, strings.Join(availableResources(), ","))
+		}
+	}
+
+	b.enabledResourcesMu.Lock()
+	defer b.enabledResourcesMu.Unlock()
+
+	var kept []string
+	for _, name := range b.enabledResources {
+		if !isCustomResourceEnabledName(name) {
+			kept = append(kept, name)
+		}
+	}
+	b.enabledResources = kept
+	b.enabledResources = append(b.enabledResources, r...)
+	slices.Sort(b.enabledResources)
+	b.enabledResources = slices.Compact(b.enabledResources)
+
+	return nil
+}
+
+func isCustomResourceEnabledName(name string) bool {
+	return strings.Contains(name, "/") || strings.Contains(name, ", Resource=")
+}
+
 // WithFieldSelectorFilter sets the fieldSelector property of a Builder.
 func (b *Builder) WithFieldSelectorFilter(fieldSelectorFilter string) {
 	b.fieldSelectorFilter = fieldSelectorFilter
@@ -168,7 +200,7 @@ func (b *Builder) WithKubeClient(c clientset.Interface) {
 }
 
 // WithCustomResourceClients sets the customResourceClients property of a Builder.
-func (b *Builder) WithCustomResourceClients(cs map[string]interface{}) {
+func (b *Builder) WithCustomResourceClients(cs map[string]any) {
 	b.customResourceClients = cs
 }
 
@@ -177,10 +209,17 @@ func (b *Builder) WithUsingAPIServerCache(u bool) {
 	b.useAPIServerCache = u
 }
 
-// WithObjectLimit sets a limit on how many objects you can list from the APIServer.
+// WithObjectLimit sets a limit on how many objects of each resource are listed from the APIServer
+// and kept in each store, including objects that arrive later through the watch.
 // This is to protect kube-state-metrics from running out of memory if the APIServer has a lot of objects.
 func (b *Builder) WithObjectLimit(l int64) {
 	b.objectLimit = l
+}
+
+// WithReleaseMemoryAfterInitialSync makes the stores return the memory freed
+// after their initial sync to the operating system.
+func (b *Builder) WithReleaseMemoryAfterInitialSync() {
+	b.memoryReleaser = newMemoryReleaser()
 }
 
 // WithFamilyGeneratorFilter configures the family generator filter which decides which
@@ -351,11 +390,14 @@ var availableStoresMu sync.RWMutex
 var availableStores = map[string]func(f *Builder) []cache.Store{
 	"certificatesigningrequests":        func(b *Builder) []cache.Store { return b.buildCsrStores() },
 	"clusterroles":                      func(b *Builder) []cache.Store { return b.buildClusterRoleStores() },
+	"clustertrustbundles":               func(b *Builder) []cache.Store { return b.buildClusterTrustBundleStores() },
 	"configmaps":                        func(b *Builder) []cache.Store { return b.buildConfigMapStores() },
 	"clusterrolebindings":               func(b *Builder) []cache.Store { return b.buildClusterRoleBindingStores() },
 	"cronjobs":                          func(b *Builder) []cache.Store { return b.buildCronJobStores() },
 	"daemonsets":                        func(b *Builder) []cache.Store { return b.buildDaemonSetStores() },
 	"deployments":                       func(b *Builder) []cache.Store { return b.buildDeploymentStores() },
+	"deviceclasses":                     func(b *Builder) []cache.Store { return b.buildDeviceClassStores() },
+	"devicetaintrules":                  func(b *Builder) []cache.Store { return b.buildDeviceTaintRuleStores() },
 	"endpoints":                         func(b *Builder) []cache.Store { return b.buildEndpointsStores() },
 	"endpointslices":                    func(b *Builder) []cache.Store { return b.buildEndpointSlicesStores() },
 	"horizontalpodautoscalers":          func(b *Builder) []cache.Store { return b.buildHPAStores() },
@@ -376,7 +418,10 @@ var availableStores = map[string]func(f *Builder) []cache.Store{
 	"pods":                              func(b *Builder) []cache.Store { return b.buildPodStores() },
 	"replicasets":                       func(b *Builder) []cache.Store { return b.buildReplicaSetStores() },
 	"replicationcontrollers":            func(b *Builder) []cache.Store { return b.buildReplicationControllerStores() },
+	"resourceclaims":                    func(b *Builder) []cache.Store { return b.buildResourceClaimStores() },
+	"resourceclaimtemplates":            func(b *Builder) []cache.Store { return b.buildResourceClaimTemplateStores() },
 	"resourcequotas":                    func(b *Builder) []cache.Store { return b.buildResourceQuotaStores() },
+	"resourceslices":                    func(b *Builder) []cache.Store { return b.buildResourceSliceStores() },
 	"roles":                             func(b *Builder) []cache.Store { return b.buildRoleStores() },
 	"rolebindings":                      func(b *Builder) []cache.Store { return b.buildRoleBindingStores() },
 	"secrets":                           func(b *Builder) []cache.Store { return b.buildSecretStores() },
@@ -388,6 +433,7 @@ var availableStores = map[string]func(f *Builder) []cache.Store{
 	"validatingadmissionpolicybindings": func(b *Builder) []cache.Store { return b.buildValidatingAdmissionPolicyBindingStores() },
 	"validatingwebhookconfigurations":   func(b *Builder) []cache.Store { return b.buildValidatingWebhookConfigurationStores() },
 	"volumeattachments":                 func(b *Builder) []cache.Store { return b.buildVolumeAttachmentStores() },
+	"volumeattributesclasses":           func(b *Builder) []cache.Store { return b.buildVolumeAttributesClassStores() },
 }
 
 // lookupStore returns the store constructor registered for name.
@@ -531,6 +577,10 @@ func (b *Builder) buildCsrStores() []cache.Store {
 	return b.buildClusterScopedStores(csrMetricFamilies(b.allowAnnotationsList["certificatesigningrequests"], b.allowLabelsList["certificatesigningrequests"]), &certv1.CertificateSigningRequest{}, createCSRListWatch, b.useAPIServerCache, b.objectLimit)
 }
 
+func (b *Builder) buildClusterTrustBundleStores() []cache.Store {
+	return b.buildClusterScopedStores(clusterTrustBundleMetricFamilies(b.allowAnnotationsList["clustertrustbundles"], b.allowLabelsList["clustertrustbundles"]), &certv1.ClusterTrustBundle{}, createClusterTrustBundleListWatch, b.useAPIServerCache, b.objectLimit)
+}
+
 func (b *Builder) buildValidatingAdmissionPolicyStores() []cache.Store {
 	return b.buildClusterScopedStores(validatingAdmissionPolicyMetricFamilies, &admissionregistrationv1.ValidatingAdmissionPolicy{}, createValidatingAdmissionPolicyListWatch, b.useAPIServerCache, b.objectLimit)
 }
@@ -553,6 +603,11 @@ func (b *Builder) buildValidatingWebhookConfigurationStores() []cache.Store {
 
 func (b *Builder) buildVolumeAttachmentStores() []cache.Store {
 	return b.buildClusterScopedStores(volumeAttachmentMetricFamilies, &storagev1.VolumeAttachment{}, createVolumeAttachmentListWatch, b.useAPIServerCache, b.objectLimit)
+}
+
+// buildVolumeAttributesClassStores returns the cluster-scoped stores for VolumeAttributesClass metrics.
+func (b *Builder) buildVolumeAttributesClassStores() []cache.Store {
+	return b.buildClusterScopedStores(volumeAttributesClassMetricFamilies(b.allowAnnotationsList["volumeattributesclasses"], b.allowLabelsList["volumeattributesclasses"]), &storagev1.VolumeAttributesClass{}, createVolumeAttributesClassListWatch, b.useAPIServerCache, b.objectLimit)
 }
 
 func (b *Builder) buildLeasesStores() []cache.Store {
@@ -579,6 +634,26 @@ func (b *Builder) buildIngressClassStores() []cache.Store {
 	return b.buildClusterScopedStores(ingressClassMetricFamilies(b.allowAnnotationsList["ingressclasses"], b.allowLabelsList["ingressclasses"]), &networkingv1.IngressClass{}, createIngressClassListWatch, b.useAPIServerCache, b.objectLimit)
 }
 
+func (b *Builder) buildDeviceClassStores() []cache.Store {
+	return b.buildClusterScopedStores(deviceClassMetricFamilies(b.allowAnnotationsList["deviceclasses"], b.allowLabelsList["deviceclasses"]), &resourcev1.DeviceClass{}, createDeviceClassListWatch, b.useAPIServerCache, b.objectLimit)
+}
+
+func (b *Builder) buildDeviceTaintRuleStores() []cache.Store {
+	return b.buildClusterScopedStores(deviceTaintRuleMetricFamilies(b.allowAnnotationsList["devicetaintrules"], b.allowLabelsList["devicetaintrules"]), &resourcev1.DeviceTaintRule{}, createDeviceTaintRuleListWatch, b.useAPIServerCache, b.objectLimit)
+}
+
+func (b *Builder) buildResourceClaimStores() []cache.Store {
+	return b.buildStoresFunc(resourceClaimMetricFamilies(b.allowAnnotationsList["resourceclaims"], b.allowLabelsList["resourceclaims"]), &resourcev1.ResourceClaim{}, createResourceClaimListWatch, b.useAPIServerCache, b.objectLimit)
+}
+
+func (b *Builder) buildResourceClaimTemplateStores() []cache.Store {
+	return b.buildStoresFunc(resourceClaimTemplateMetricFamilies(b.allowAnnotationsList["resourceclaimtemplates"], b.allowLabelsList["resourceclaimtemplates"]), &resourcev1.ResourceClaimTemplate{}, createResourceClaimTemplateListWatch, b.useAPIServerCache, b.objectLimit)
+}
+
+func (b *Builder) buildResourceSliceStores() []cache.Store {
+	return b.buildClusterScopedStores(resourceSliceMetricFamilies(b.allowAnnotationsList["resourceslices"], b.allowLabelsList["resourceslices"]), &resourcev1.ResourceSlice{}, createResourceSliceListWatch, b.useAPIServerCache, b.objectLimit)
+}
+
 // buildClusterScopedStores delegates to the configured buildStoresFunc (honouring
 // any custom function injected via WithGenerateStoresFunc) while guaranteeing that
 // cluster-scoped resources are watched exactly once across all namespaces.
@@ -588,7 +663,7 @@ func (b *Builder) buildIngressClassStores() []cache.Store {
 // number of namespaces the caller originally configured.
 func (b *Builder) buildClusterScopedStores(
 	metricFamilies []generator.FamilyGenerator,
-	expectedType interface{},
+	expectedType any,
 	listWatchFunc func(kubeClient clientset.Interface, ns string, fieldSelector string) cache.ListerWatcher,
 	useAPIServerCache bool, objectLimit int64,
 ) []cache.Store {
@@ -605,7 +680,7 @@ func (b *Builder) buildClusterScopedStores(
 
 func (b *Builder) buildStores(
 	metricFamilies []generator.FamilyGenerator,
-	expectedType interface{},
+	expectedType any,
 	listWatchFunc func(kubeClient clientset.Interface, ns string, fieldSelector string) cache.ListerWatcher,
 	useAPIServerCache bool, objectLimit int64,
 ) []cache.Store {
@@ -617,6 +692,7 @@ func (b *Builder) buildStores(
 		store := metricsstore.NewMetricsStore(
 			familyHeaders,
 			composedMetricGenFuncs,
+			b.storeOptions(expectedType, objectLimit)...,
 		)
 		if b.fieldSelectorFilter != "" {
 			klog.InfoS("FieldSelector is used", "fieldSelector", b.fieldSelectorFilter)
@@ -631,6 +707,7 @@ func (b *Builder) buildStores(
 		store := metricsstore.NewMetricsStore(
 			familyHeaders,
 			composedMetricGenFuncs,
+			b.storeOptions(expectedType, objectLimit)...,
 		)
 		if b.fieldSelectorFilter != "" {
 			klog.InfoS("FieldSelector is used", "fieldSelector", b.fieldSelectorFilter)
@@ -646,8 +723,8 @@ func (b *Builder) buildStores(
 // TODO(Garrybest): Merge `buildStores` and `buildCustomResourceStores`
 func (b *Builder) buildCustomResourceStores(resourceName string,
 	metricFamilies []generator.FamilyGenerator,
-	expectedType interface{},
-	listWatchFunc func(customResourceClient interface{}, ns string, fieldSelector string) cache.ListerWatcher,
+	expectedType any,
+	listWatchFunc func(customResourceClient any, ns string, fieldSelector string) cache.ListerWatcher,
 	useAPIServerCache bool, objectLimit int64,
 ) []cache.Store {
 	metricFamilies = generator.FilterFamilyGenerators(b.familyGeneratorFilter, metricFamilies)
@@ -675,6 +752,7 @@ func (b *Builder) buildCustomResourceStores(resourceName string,
 		store := metricsstore.NewMetricsStore(
 			familyHeaders,
 			composedMetricGenFuncs,
+			b.storeOptions(expectedType, objectLimit)...,
 		)
 		if b.fieldSelectorFilter != "" {
 			klog.InfoS("FieldSelector is used", "fieldSelector", b.fieldSelectorFilter)
@@ -689,6 +767,7 @@ func (b *Builder) buildCustomResourceStores(resourceName string,
 		store := metricsstore.NewMetricsStore(
 			familyHeaders,
 			composedMetricGenFuncs,
+			b.storeOptions(expectedType, objectLimit)...,
 		)
 		klog.InfoS("FieldSelector is used", "fieldSelector", b.fieldSelectorFilter)
 		listWatcher := listWatchFunc(customResourceClient, ns, b.fieldSelectorFilter)
@@ -711,10 +790,44 @@ func newCRReflectorStopCh(ctx context.Context, gvkStopCh chan struct{}) chan str
 	return stopCh
 }
 
+// storeOptions returns the options of a store the builder creates.
+func (b *Builder) storeOptions(expectedType any, objectLimit int64) []metricsstore.Option {
+	opts := []metricsstore.Option{b.objectLimitOption(expectedType, objectLimit)}
+	if b.memoryReleaser != nil {
+		// Bound here rather than read in the hook: a ConfigureStore callback
+		// can apply WithReleaseMemoryAfterInitialSync again, replacing the
+		// releaser while this store relists.
+		schedule := b.memoryReleaser.schedule
+		// Only the initial sync: a store whose watch keeps failing relists
+		// every few seconds, and would force a GC each time.
+		var once sync.Once
+		opts = append(opts, metricsstore.WithReplaceHook(func() { once.Do(schedule) }))
+	}
+	return opts
+}
+
+// objectLimitOption limits the number of objects a store keeps and counts the
+// add/update events it drops once the limit is reached.
+func (b *Builder) objectLimitOption(expectedType any, objectLimit int64) metricsstore.Option {
+	if b.listWatchMetrics == nil {
+		return metricsstore.WithObjectLimit(objectLimit, nil)
+	}
+	dropped := b.listWatchMetrics.ObjectsDropped
+	resource := reflect.TypeOf(expectedType).String()
+	// Look the counter up on the first drop rather than here, so that a store
+	// that never drops an object does not export a zero series.
+	var counter prometheus.Counter
+	var once sync.Once
+	return metricsstore.WithObjectLimit(objectLimit, func() {
+		once.Do(func() { counter = dropped.WithLabelValues(resource) })
+		counter.Inc()
+	})
+}
+
 // startReflector starts a Kubernetes client-go reflector with the given
 // listWatcher and registers it with the given store.
 func (b *Builder) startReflector(
-	expectedType interface{},
+	expectedType any,
 	store cache.Store,
 	listWatcher cache.ListerWatcher,
 	useAPIServerCache bool,

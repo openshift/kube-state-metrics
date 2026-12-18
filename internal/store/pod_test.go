@@ -24,7 +24,6 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 
 	generator "k8s.io/kube-state-metrics/v2/pkg/metric_generator"
 	"k8s.io/kube-state-metrics/v2/pkg/options"
@@ -36,66 +35,65 @@ func TestPodStore(t *testing.T) {
 	startTime := 1501569018
 	metav1StartTime := metav1.Unix(int64(startTime), 0)
 	restartPolicyAlways := v1.ContainerRestartPolicyAlways
+	// The kubelet reports a terminated state without timestamps when it lost
+	// track of a container.
+	unknownTerminated := v1.ContainerState{
+		Terminated: &v1.ContainerStateTerminated{Reason: "ContainerStatusUnknown", ExitCode: 137},
+	}
 
 	cases := []generateMetricsTestCase{
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-				},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
 				Spec: v1.PodSpec{
 					ResourceClaims: []v1.PodResourceClaim{
-						{Name: "gpu", ResourceClaimName: ptr.To("shared-gpu-claim")},
-						{Name: "gpu-tmpl", ResourceClaimTemplateName: ptr.To("gpu-template")},
+						{Name: "gpu", ResourceClaimName: new("shared-gpu-claim")},
+						{Name: "gpu-tmpl", ResourceClaimTemplateName: new("gpu-template")},
 					},
 				},
 				Status: v1.PodStatus{
 					ResourceClaimStatuses: []v1.PodResourceClaimStatus{
-						{Name: "gpu-tmpl", ResourceClaimName: ptr.To("pod1-gpu-tmpl-abcde")},
+						{Name: "gpu-tmpl", ResourceClaimName: new("pod1-gpu-tmpl-abcde")},
 					},
 				},
 			},
 			Want: `
-				# HELP kube_pod_resourceclaim_info Information about a DRA ResourceClaim referenced by a pod, one series per pod.spec.resourceClaims entry; claim_name is the pod-local reference and resourceclaim_name is the resolved ResourceClaim object name.
+				# HELP kube_pod_resourceclaim_info Information about a DRA ResourceClaim referenced by a pod, one series per pod.spec.resourceClaims entry; claim_name is the pod-local reference and resourceclaim is the resolved ResourceClaim object name.
 				# TYPE kube_pod_resourceclaim_info gauge
-				kube_pod_resourceclaim_info{claim_name="gpu",namespace="ns1",pod="pod1",resourceclaim_name="shared-gpu-claim",resourceclaim_template_name="",uid="uid1"} 1
-				kube_pod_resourceclaim_info{claim_name="gpu-tmpl",namespace="ns1",pod="pod1",resourceclaim_name="pod1-gpu-tmpl-abcde",resourceclaim_template_name="gpu-template",uid="uid1"} 1
+				kube_pod_resourceclaim_info{claim_name="gpu",namespace="ns1",pod="pod1",resourceclaim="shared-gpu-claim",resourceclaimtemplate="",uid="uid1"} 1
+				kube_pod_resourceclaim_info{claim_name="gpu-tmpl",namespace="ns1",pod="pod1",resourceclaim="pod1-gpu-tmpl-abcde",resourceclaimtemplate="gpu-template",uid="uid1"} 1
 			`,
 			MetricNames: []string{"kube_pod_resourceclaim_info"},
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod2",
-					Namespace: "ns2",
-					UID:       "uid2",
-				},
+				Name:      "pod2",
+				Namespace: "ns2",
+				UID:       "uid2",
 				Spec: v1.PodSpec{
 					ResourceClaims: []v1.PodResourceClaim{
 						// Template-backed claim with no status resolution yet (pending):
-						// resourceclaim_name stays empty but the series is still emitted.
-						{Name: "pending", ResourceClaimTemplateName: ptr.To("gpu-template")},
+						// resourceclaim stays empty but the series is still emitted.
+						{Name: "pending", ResourceClaimTemplateName: new("gpu-template")},
 						// Malformed entry with neither name nor template set -> skipped.
 						{Name: "bad"},
 					},
 				},
 			},
 			Want: `
-				# HELP kube_pod_resourceclaim_info Information about a DRA ResourceClaim referenced by a pod, one series per pod.spec.resourceClaims entry; claim_name is the pod-local reference and resourceclaim_name is the resolved ResourceClaim object name.
+				# HELP kube_pod_resourceclaim_info Information about a DRA ResourceClaim referenced by a pod, one series per pod.spec.resourceClaims entry; claim_name is the pod-local reference and resourceclaim is the resolved ResourceClaim object name.
 				# TYPE kube_pod_resourceclaim_info gauge
-				kube_pod_resourceclaim_info{claim_name="pending",namespace="ns2",pod="pod2",resourceclaim_name="",resourceclaim_template_name="gpu-template",uid="uid2"} 1
+				kube_pod_resourceclaim_info{claim_name="pending",namespace="ns2",pod="pod2",resourceclaim="",resourceclaimtemplate="gpu-template",uid="uid2"} 1
 			`,
 			MetricNames: []string{"kube_pod_resourceclaim_info"},
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-				},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
 				Spec: v1.PodSpec{
 					Containers: []v1.Container{
 						{
@@ -123,11 +121,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod2",
-					Namespace: "ns2",
-					UID:       "uid2",
-				},
+				Name:      "pod2",
+				Namespace: "ns2",
+				UID:       "uid2",
 				Spec: v1.PodSpec{
 					Containers: []v1.Container{
 						{
@@ -184,11 +180,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-				},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
 				Spec: v1.PodSpec{
 					Containers: []v1.Container{
 						{
@@ -214,11 +208,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod2",
-					Namespace: "ns2",
-					UID:       "uid2",
-				},
+				Name:      "pod2",
+				Namespace: "ns2",
+				UID:       "uid2",
 				Spec: v1.PodSpec{
 					Containers: []v1.Container{
 						{
@@ -254,11 +246,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod3",
-					Namespace: "ns3",
-					UID:       "uid3",
-				},
+				Name:      "pod3",
+				Namespace: "ns3",
+				UID:       "uid3",
 				Spec: v1.PodSpec{
 					Containers: []v1.Container{
 						{
@@ -314,11 +304,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-				},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
 				Spec: v1.PodSpec{
 					Containers: []v1.Container{
 						{
@@ -345,11 +333,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod2",
-					Namespace: "ns2",
-					UID:       "uid2",
-				},
+				Name:      "pod2",
+				Namespace: "ns2",
+				UID:       "uid2",
 				Spec: v1.PodSpec{
 					InitContainers: []v1.Container{
 						{
@@ -376,11 +362,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod2",
-					Namespace: "ns2",
-					UID:       "uid2",
-				},
+				Name:      "pod2",
+				Namespace: "ns2",
+				UID:       "uid2",
 				Spec: v1.PodSpec{
 					Containers: []v1.Container{
 						{
@@ -416,11 +400,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod2",
-					Namespace: "ns2",
-					UID:       "uid2",
-				},
+				Name:      "pod2",
+				Namespace: "ns2",
+				UID:       "uid2",
 				Spec: v1.PodSpec{
 					InitContainers: []v1.Container{
 						{
@@ -456,11 +438,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-				},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
 				Spec: v1.PodSpec{
 					Containers: []v1.Container{
 						{
@@ -544,11 +524,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-				},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
 				Spec: v1.PodSpec{
 					Containers: []v1.Container{
 						{
@@ -602,11 +580,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod2",
-					Namespace: "ns2",
-					UID:       "uid2",
-				},
+				Name:      "pod2",
+				Namespace: "ns2",
+				UID:       "uid2",
 				Spec: v1.PodSpec{
 					Containers: []v1.Container{
 						{
@@ -677,11 +653,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod3",
-					Namespace: "ns3",
-					UID:       "uid3",
-				},
+				Name:      "pod3",
+				Namespace: "ns3",
+				UID:       "uid3",
 				Spec: v1.PodSpec{
 					Containers: []v1.Container{
 						{
@@ -744,11 +718,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod6",
-					Namespace: "ns6",
-					UID:       "uid6",
-				},
+				Name:      "pod6",
+				Namespace: "ns6",
+				UID:       "uid6",
 				Spec: v1.PodSpec{
 					Containers: []v1.Container{
 						{
@@ -821,11 +793,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod7",
-					Namespace: "ns7",
-					UID:       "uid7",
-				},
+				Name:      "pod7",
+				Namespace: "ns7",
+				UID:       "uid7",
 				Spec: v1.PodSpec{
 					Containers: []v1.Container{
 						{
@@ -897,12 +867,50 @@ func TestPodStore(t *testing.T) {
 			},
 		},
 		{
+			// Unset timestamps must not be emitted as year 1.
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod4",
-					Namespace: "ns4",
-					UID:       "uid4",
+				Name:      "pod_unknown",
+				Namespace: "ns",
+				UID:       "uid_unknown",
+				Status: v1.PodStatus{
+					ContainerStatuses: []v1.ContainerStatus{
+						{
+							Name:                 "container",
+							State:                unknownTerminated,
+							LastTerminationState: unknownTerminated,
+						},
+					},
+					InitContainerStatuses: []v1.ContainerStatus{
+						{
+							Name:                 "init",
+							State:                unknownTerminated,
+							LastTerminationState: unknownTerminated,
+						},
+					},
 				},
+			},
+			Want: `
+				# HELP kube_pod_container_state_started [STABLE] Start time in unix timestamp for a pod container.
+				# HELP kube_pod_container_status_last_terminated_timestamp Last terminated time for a pod container in unix timestamp.
+				# HELP kube_pod_init_container_state_started Start time in unix timestamp for a pod init container.
+				# HELP kube_pod_init_container_status_last_terminated_timestamp Last terminated time for a pod init container in unix timestamp.
+				# TYPE kube_pod_container_state_started gauge
+				# TYPE kube_pod_container_status_last_terminated_timestamp gauge
+				# TYPE kube_pod_init_container_state_started gauge
+				# TYPE kube_pod_init_container_status_last_terminated_timestamp gauge
+			`,
+			MetricNames: []string{
+				"kube_pod_container_state_started",
+				"kube_pod_container_status_last_terminated_timestamp",
+				"kube_pod_init_container_state_started",
+				"kube_pod_init_container_status_last_terminated_timestamp",
+			},
+		},
+		{
+			Obj: &v1.Pod{
+				Name:      "pod4",
+				Namespace: "ns4",
+				UID:       "uid4",
 				Spec: v1.PodSpec{
 					Containers: []v1.Container{
 						{
@@ -950,11 +958,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod5",
-					Namespace: "ns5",
-					UID:       "uid5",
-				},
+				Name:      "pod5",
+				Namespace: "ns5",
+				UID:       "uid5",
 				Spec: v1.PodSpec{
 					Containers: []v1.Container{
 						{
@@ -1002,11 +1008,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod7",
-					Namespace: "ns7",
-					UID:       "uid7",
-				},
+				Name:      "pod7",
+				Namespace: "ns7",
+				UID:       "uid7",
 				Spec: v1.PodSpec{
 					Containers: []v1.Container{
 						{
@@ -1055,12 +1059,10 @@ func TestPodStore(t *testing.T) {
 		{
 
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "pod1",
-					CreationTimestamp: metav1.Time{Time: time.Unix(1500000000, 0)},
-					Namespace:         "ns1",
-					UID:               "abc-123-xxx",
-				},
+				Name:              "pod1",
+				CreationTimestamp: metav1.Time{Time: time.Unix(1500000000, 0)},
+				Namespace:         "ns1",
+				UID:               "abc-123-xxx",
 				Spec: v1.PodSpec{
 					NodeName:          "node1",
 					PriorityClassName: "system-node-critical",
@@ -1114,13 +1116,11 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "pod1",
-					CreationTimestamp: metav1.Time{Time: time.Unix(1500000000, 0)},
-					Namespace:         "ns1",
-					UID:               "abc-123-xxx",
-					DeletionTimestamp: &metav1.Time{Time: time.Unix(1800000000, 0)},
-				},
+				Name:              "pod1",
+				CreationTimestamp: metav1.Time{Time: time.Unix(1500000000, 0)},
+				Namespace:         "ns1",
+				UID:               "abc-123-xxx",
+				DeletionTimestamp: &metav1.Time{Time: time.Unix(1800000000, 0)},
 				Spec: v1.PodSpec{
 					NodeName:          "node1",
 					PriorityClassName: "system-node-critical",
@@ -1140,11 +1140,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod2",
-					Namespace: "ns2",
-					UID:       "uid2",
-				},
+				Name:      "pod2",
+				Namespace: "ns2",
+				UID:       "uid2",
 				Spec: v1.PodSpec{
 					RestartPolicy: v1.RestartPolicyAlways,
 				},
@@ -1158,11 +1156,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod2",
-					Namespace: "ns2",
-					UID:       "uid2",
-				},
+				Name:      "pod2",
+				Namespace: "ns2",
+				UID:       "uid2",
 				Spec: v1.PodSpec{
 					RestartPolicy: v1.RestartPolicyOnFailure,
 				},
@@ -1176,16 +1172,14 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod2",
-					Namespace: "ns2",
-					UID:       "abc-456-xxx",
-					OwnerReferences: []metav1.OwnerReference{
-						{
-							Kind:       "ReplicaSet",
-							Name:       "rs-name",
-							Controller: &test,
-						},
+				Name:      "pod2",
+				Namespace: "ns2",
+				UID:       "abc-456-xxx",
+				OwnerReferences: []metav1.OwnerReference{
+					{
+						Kind:       "ReplicaSet",
+						Name:       "rs-name",
+						Controller: &test,
 					},
 				},
 				Spec: v1.PodSpec{
@@ -1270,11 +1264,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-				},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
 				Status: v1.PodStatus{
 					Phase: v1.PodRunning,
 				},
@@ -1292,11 +1284,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod2",
-					Namespace: "ns2",
-					UID:       "uid2",
-				},
+				Name:      "pod2",
+				Namespace: "ns2",
+				UID:       "uid2",
 				Status: v1.PodStatus{
 					Phase: v1.PodPending,
 				},
@@ -1315,11 +1305,9 @@ func TestPodStore(t *testing.T) {
 		{
 
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod3",
-					Namespace: "ns3",
-					UID:       "uid3",
-				},
+				Name:      "pod3",
+				Namespace: "ns3",
+				UID:       "uid3",
 				Status: v1.PodStatus{
 					Phase: v1.PodUnknown,
 				},
@@ -1337,12 +1325,10 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "pod4",
-					Namespace:         "ns4",
-					UID:               "uid4",
-					DeletionTimestamp: &metav1.Time{},
-				},
+				Name:              "pod4",
+				Namespace:         "ns4",
+				UID:               "uid4",
+				DeletionTimestamp: &metav1.Time{},
 				Status: v1.PodStatus{
 					Phase:  v1.PodRunning,
 					Reason: "NodeLost",
@@ -1364,11 +1350,62 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
+				Name:              "pod4",
+				Namespace:         "ns4",
+				UID:               "uid4",
+				DeletionTimestamp: &metav1.Time{},
+				Status: v1.PodStatus{
+					Phase:  v1.PodFailed,
+					Reason: "OutOfcpu",
 				},
+			},
+			Want: `
+				# HELP kube_pod_status_reason The pod status reasons
+				# TYPE kube_pod_status_reason gauge
+				kube_pod_status_reason{namespace="ns4",pod="pod4",reason="OutOfcpu",uid="uid4"} 1
+`,
+			MetricNames: []string{"kube_pod_status_reason"},
+		},
+		{
+			Obj: &v1.Pod{
+				Name:              "pod4",
+				Namespace:         "ns4",
+				UID:               "uid4",
+				DeletionTimestamp: &metav1.Time{},
+				Status: v1.PodStatus{
+					Phase:  v1.PodFailed,
+					Reason: "OutOfmemory",
+				},
+			},
+			Want: `
+				# HELP kube_pod_status_reason The pod status reasons
+				# TYPE kube_pod_status_reason gauge
+				kube_pod_status_reason{namespace="ns4",pod="pod4",reason="OutOfmemory",uid="uid4"} 1
+`,
+			MetricNames: []string{"kube_pod_status_reason"},
+		},
+		{
+			Obj: &v1.Pod{
+				Name:      "pod4",
+				Namespace: "ns4",
+				UID:       "uid4",
+				Status: v1.PodStatus{
+					Phase:  v1.PodFailed,
+					Reason: "TopologyAffinityError",
+				},
+			},
+			Want: `
+				# HELP kube_pod_status_reason The pod status reasons
+				# TYPE kube_pod_status_reason gauge
+				kube_pod_status_reason{namespace="ns4",pod="pod4",reason="TopologyAffinityError",uid="uid4"} 1
+`,
+			MetricNames: []string{"kube_pod_status_reason"},
+		},
+		{
+			Obj: &v1.Pod{
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
 				Status: v1.PodStatus{
 					QOSClass: v1.PodQOSBestEffort,
 				},
@@ -1384,12 +1421,10 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "pod4",
-					Namespace:         "ns4",
-					UID:               "uid4",
-					DeletionTimestamp: &metav1.Time{},
-				},
+				Name:              "pod4",
+				Namespace:         "ns4",
+				UID:               "uid4",
+				DeletionTimestamp: &metav1.Time{},
 				Status: v1.PodStatus{
 					Phase:  v1.PodRunning,
 					Reason: "Evicted",
@@ -1404,11 +1439,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod5",
-					Namespace: "ns5",
-					UID:       "uid5",
-				},
+				Name:      "pod5",
+				Namespace: "ns5",
+				UID:       "uid5",
 				Status: v1.PodStatus{
 					Conditions: []v1.PodCondition{
 						{
@@ -1427,11 +1460,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod6",
-					Namespace: "ns6",
-					UID:       "uid6",
-				},
+				Name:      "pod6",
+				Namespace: "ns6",
+				UID:       "uid6",
 				Status: v1.PodStatus{
 					Conditions: []v1.PodCondition{
 						{
@@ -1449,11 +1480,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod7disruption",
-					Namespace: "ns7",
-					UID:       "uid7",
-				},
+				Name:      "pod7disruption",
+				Namespace: "ns7",
+				UID:       "uid7",
 				Status: v1.PodStatus{
 					Conditions: []v1.PodCondition{
 						{
@@ -1472,12 +1501,10 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "pod4",
-					Namespace:         "ns4",
-					UID:               "uid4",
-					DeletionTimestamp: &metav1.Time{},
-				},
+				Name:              "pod4",
+				Namespace:         "ns4",
+				UID:               "uid4",
+				DeletionTimestamp: &metav1.Time{},
 				Status: v1.PodStatus{
 					Phase:  v1.PodRunning,
 					Reason: "UnexpectedAdmissionError",
@@ -1492,12 +1519,10 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "pod4",
-					Namespace:         "ns4",
-					UID:               "uid4",
-					DeletionTimestamp: &metav1.Time{},
-				},
+				Name:              "pod4",
+				Namespace:         "ns4",
+				UID:               "uid4",
+				DeletionTimestamp: &metav1.Time{},
 				Status: v1.PodStatus{
 					Phase:  v1.PodRunning,
 					Reason: "NodeAffinity",
@@ -1512,12 +1537,10 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "pod4",
-					Namespace:         "ns4",
-					UID:               "uid4",
-					DeletionTimestamp: &metav1.Time{},
-				},
+				Name:              "pod4",
+				Namespace:         "ns4",
+				UID:               "uid4",
+				DeletionTimestamp: &metav1.Time{},
 				Status: v1.PodStatus{
 					Phase:  v1.PodRunning,
 					Reason: "Shutdown",
@@ -1532,12 +1555,10 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "pod4",
-					Namespace:         "ns4",
-					UID:               "uid4",
-					DeletionTimestamp: &metav1.Time{},
-				},
+				Name:              "pod4",
+				Namespace:         "ns4",
+				UID:               "uid4",
+				DeletionTimestamp: &metav1.Time{},
 				Status: v1.PodStatus{
 					Phase:  v1.PodRunning,
 					Reason: "PreemptionByScheduler",
@@ -1552,12 +1573,10 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "pod4",
-					Namespace:         "ns4",
-					UID:               "uid4",
-					DeletionTimestamp: &metav1.Time{},
-				},
+				Name:              "pod4",
+				Namespace:         "ns4",
+				UID:               "uid4",
+				DeletionTimestamp: &metav1.Time{},
 				Status: v1.PodStatus{
 					Phase:  v1.PodRunning,
 					Reason: "TerminationByKubelet",
@@ -1572,12 +1591,10 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "pod4",
-					Namespace:         "ns4",
-					UID:               "uid4",
-					DeletionTimestamp: &metav1.Time{},
-				},
+				Name:              "pod4",
+				Namespace:         "ns4",
+				UID:               "uid4",
+				DeletionTimestamp: &metav1.Time{},
 				Status: v1.PodStatus{
 					Phase:  v1.PodRunning,
 					Reason: "other reason",
@@ -1592,11 +1609,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod4",
-					Namespace: "ns4",
-					UID:       "uid4",
-				},
+				Name:      "pod4",
+				Namespace: "ns4",
+				UID:       "uid4",
 				Status: v1.PodStatus{
 					Phase: v1.PodPending,
 					Conditions: []v1.PodCondition{
@@ -1617,11 +1632,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-				},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
 				Status: v1.PodStatus{
 					Conditions: []v1.PodCondition{
 						{
@@ -1643,11 +1656,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-				},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
 				Status: v1.PodStatus{
 					Conditions: []v1.PodCondition{
 						{
@@ -1668,11 +1679,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-				},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
 				Status: v1.PodStatus{
 					Conditions: []v1.PodCondition{
 						{
@@ -1694,11 +1703,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-				},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
 				Status: v1.PodStatus{
 					Conditions: []v1.PodCondition{
 						{
@@ -1719,11 +1726,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-				},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
 				Status: v1.PodStatus{
 					Conditions: []v1.PodCondition{
 						{
@@ -1750,11 +1755,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod2",
-					Namespace: "ns2",
-					UID:       "uid2",
-				},
+				Name:      "pod2",
+				Namespace: "ns2",
+				UID:       "uid2",
 				Status: v1.PodStatus{
 					Conditions: []v1.PodCondition{
 						{
@@ -1780,11 +1783,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-				},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
 				Status: v1.PodStatus{
 					Conditions: []v1.PodCondition{
 						{
@@ -1811,11 +1812,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod2",
-					Namespace: "ns2",
-					UID:       "uid2",
-				},
+				Name:      "pod2",
+				Namespace: "ns2",
+				UID:       "uid2",
 				Status: v1.PodStatus{
 					Conditions: []v1.PodCondition{
 						{
@@ -1838,11 +1837,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod2",
-					Namespace: "ns2",
-					UID:       "uid2",
-				},
+				Name:      "pod2",
+				Namespace: "ns2",
+				UID:       "uid2",
 				Status: v1.PodStatus{
 					Conditions: []v1.PodCondition{
 						{
@@ -1863,11 +1860,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-				},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
 				Spec: v1.PodSpec{
 					Containers: []v1.Container{
 						{
@@ -1951,16 +1946,16 @@ func TestPodStore(t *testing.T) {
 				kube_pod_container_resource_requests{container="pod1_con1",namespace="ns1",node="",pod="pod1",resource="storage",unit="byte",uid="uid1"} 4e+08
 				kube_pod_container_resource_requests{container="pod1_con2",namespace="ns1",node="",pod="pod1",resource="cpu",unit="core",uid="uid1"} 0.3
 				kube_pod_container_resource_requests{container="pod1_con2",namespace="ns1",node="",pod="pod1",resource="memory",unit="byte",uid="uid1"} 2e+08
-				kube_pod_init_container_resource_limits{container="pod1_initcon1",namespace="ns1",node="",pod="pod1",resource="cpu",unit="core",uid="uid1"} 0.2
-				kube_pod_init_container_resource_limits{container="pod1_initcon1",namespace="ns1",node="",pod="pod1",resource="ephemeral_storage",unit="byte",uid="uid1"} 3e+08
-				kube_pod_init_container_resource_limits{container="pod1_initcon1",namespace="ns1",node="",pod="pod1",resource="memory",unit="byte",uid="uid1"} 1e+08
-				kube_pod_init_container_resource_limits{container="pod1_initcon1",namespace="ns1",node="",pod="pod1",resource="nvidia_com_gpu",unit="integer",uid="uid1"} 1
-				kube_pod_init_container_resource_limits{container="pod1_initcon1",namespace="ns1",node="",pod="pod1",resource="storage",unit="byte",uid="uid1"} 4e+08
-				kube_pod_init_container_resource_requests{container="pod1_initcon1",namespace="ns1",node="",pod="pod1",resource="cpu",unit="core",uid="uid1"} 0.2
-				kube_pod_init_container_resource_requests{container="pod1_initcon1",namespace="ns1",node="",pod="pod1",resource="ephemeral_storage",unit="byte",uid="uid1"} 3e+08
-				kube_pod_init_container_resource_requests{container="pod1_initcon1",namespace="ns1",node="",pod="pod1",resource="memory",unit="byte",uid="uid1"} 1e+08
-				kube_pod_init_container_resource_requests{container="pod1_initcon1",namespace="ns1",node="",pod="pod1",resource="nvidia_com_gpu",unit="integer",uid="uid1"} 1
-				kube_pod_init_container_resource_requests{container="pod1_initcon1",namespace="ns1",node="",pod="pod1",resource="storage",unit="byte",uid="uid1"} 4e+08
+				kube_pod_init_container_resource_limits{container="pod1_initcon1",namespace="ns1",pod="pod1",resource="cpu",unit="core",uid="uid1"} 0.2
+				kube_pod_init_container_resource_limits{container="pod1_initcon1",namespace="ns1",pod="pod1",resource="ephemeral_storage",unit="byte",uid="uid1"} 3e+08
+				kube_pod_init_container_resource_limits{container="pod1_initcon1",namespace="ns1",pod="pod1",resource="memory",unit="byte",uid="uid1"} 1e+08
+				kube_pod_init_container_resource_limits{container="pod1_initcon1",namespace="ns1",pod="pod1",resource="nvidia_com_gpu",unit="integer",uid="uid1"} 1
+				kube_pod_init_container_resource_limits{container="pod1_initcon1",namespace="ns1",pod="pod1",resource="storage",unit="byte",uid="uid1"} 4e+08
+				kube_pod_init_container_resource_requests{container="pod1_initcon1",namespace="ns1",pod="pod1",resource="cpu",unit="core",uid="uid1"} 0.2
+				kube_pod_init_container_resource_requests{container="pod1_initcon1",namespace="ns1",pod="pod1",resource="ephemeral_storage",unit="byte",uid="uid1"} 3e+08
+				kube_pod_init_container_resource_requests{container="pod1_initcon1",namespace="ns1",pod="pod1",resource="memory",unit="byte",uid="uid1"} 1e+08
+				kube_pod_init_container_resource_requests{container="pod1_initcon1",namespace="ns1",pod="pod1",resource="nvidia_com_gpu",unit="integer",uid="uid1"} 1
+				kube_pod_init_container_resource_requests{container="pod1_initcon1",namespace="ns1",pod="pod1",resource="storage",unit="byte",uid="uid1"} 4e+08
 			`,
 			MetricNames: []string{
 				"kube_pod_container_resource_requests",
@@ -1971,13 +1966,81 @@ func TestPodStore(t *testing.T) {
 			},
 		},
 		{
+			// Huge pages and attachable volumes are labelled with the byte unit; a
+			// name that is also an extended resource gets an integer series too.
+			Obj: &v1.Pod{
+				Name:      "pod3",
+				Namespace: "ns3",
+				UID:       "uid3",
+				Spec: v1.PodSpec{
+					NodeName: "node1",
+					Containers: []v1.Container{
+						{
+							Name: "pod3_con1",
+							Resources: v1.ResourceRequirements{
+								Requests: map[v1.ResourceName]resource.Quantity{
+									v1.ResourceName("hugepages-2Mi"):              resource.MustParse("4Mi"),
+									v1.ResourceName("attachable-volumes-aws-ebs"): resource.MustParse("39"),
+								},
+								Limits: map[v1.ResourceName]resource.Quantity{
+									v1.ResourceName("hugepages-2Mi"):              resource.MustParse("8Mi"),
+									v1.ResourceName("attachable-volumes-aws-ebs"): resource.MustParse("40"),
+									// Both a huge page and an extended resource name.
+									v1.ResourceName("hugepages-vendor.example.com/foo"): resource.MustParse("4"),
+								},
+							},
+						},
+					},
+					InitContainers: []v1.Container{
+						{
+							Name: "pod3_initcon1",
+							Resources: v1.ResourceRequirements{
+								Requests: map[v1.ResourceName]resource.Quantity{
+									v1.ResourceName("hugepages-1Gi"):              resource.MustParse("1Gi"),
+									v1.ResourceName("attachable-volumes-csi-foo"): resource.MustParse("2"),
+								},
+								Limits: map[v1.ResourceName]resource.Quantity{
+									v1.ResourceName("hugepages-1Gi"):              resource.MustParse("2Gi"),
+									v1.ResourceName("attachable-volumes-csi-foo"): resource.MustParse("3"),
+								},
+							},
+						},
+					},
+				},
+			},
+			Want: `
+				# HELP kube_pod_container_resource_limits [STABLE] The number of requested limit resource by a container. It is recommended to use the kube_pod_resource_limits metric exposed by kube-scheduler instead, as it is more precise.
+				# HELP kube_pod_container_resource_requests [STABLE] The number of requested request resource by a container. It is recommended to use the kube_pod_resource_requests metric exposed by kube-scheduler instead, as it is more precise.
+				# HELP kube_pod_init_container_resource_limits The number of requested limit resource by an init container.
+				# HELP kube_pod_init_container_resource_requests The number of requested request resource by an init container.
+				# TYPE kube_pod_container_resource_limits gauge
+				# TYPE kube_pod_container_resource_requests gauge
+				# TYPE kube_pod_init_container_resource_limits gauge
+				# TYPE kube_pod_init_container_resource_requests gauge
+				kube_pod_container_resource_limits{container="pod3_con1",namespace="ns3",node="node1",pod="pod3",resource="attachable_volumes_aws_ebs",unit="byte",uid="uid3"} 40
+				kube_pod_container_resource_limits{container="pod3_con1",namespace="ns3",node="node1",pod="pod3",resource="hugepages_2Mi",unit="byte",uid="uid3"} 8.388608e+06
+				kube_pod_container_resource_limits{container="pod3_con1",namespace="ns3",node="node1",pod="pod3",resource="hugepages_vendor_example_com_foo",unit="byte",uid="uid3"} 4
+				kube_pod_container_resource_limits{container="pod3_con1",namespace="ns3",node="node1",pod="pod3",resource="hugepages_vendor_example_com_foo",unit="integer",uid="uid3"} 4
+				kube_pod_container_resource_requests{container="pod3_con1",namespace="ns3",node="node1",pod="pod3",resource="attachable_volumes_aws_ebs",unit="byte",uid="uid3"} 39
+				kube_pod_container_resource_requests{container="pod3_con1",namespace="ns3",node="node1",pod="pod3",resource="hugepages_2Mi",unit="byte",uid="uid3"} 4.194304e+06
+				kube_pod_init_container_resource_limits{container="pod3_initcon1",namespace="ns3",pod="pod3",resource="attachable_volumes_csi_foo",unit="byte",uid="uid3"} 3
+				kube_pod_init_container_resource_limits{container="pod3_initcon1",namespace="ns3",pod="pod3",resource="hugepages_1Gi",unit="byte",uid="uid3"} 2.147483648e+09
+				kube_pod_init_container_resource_requests{container="pod3_initcon1",namespace="ns3",pod="pod3",resource="attachable_volumes_csi_foo",unit="byte",uid="uid3"} 2
+				kube_pod_init_container_resource_requests{container="pod3_initcon1",namespace="ns3",pod="pod3",resource="hugepages_1Gi",unit="byte",uid="uid3"} 1.073741824e+09
+			`,
+			MetricNames: []string{
+				"kube_pod_container_resource_requests",
+				"kube_pod_container_resource_limits",
+				"kube_pod_init_container_resource_limits",
+				"kube_pod_init_container_resource_requests",
+			},
+		},
+		{
 
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod2",
-					Namespace: "ns2",
-					UID:       "uid2",
-				},
+				Name:      "pod2",
+				Namespace: "ns2",
+				UID:       "uid2",
 				Spec: v1.PodSpec{
 					Containers: []v1.Container{
 						{
@@ -2033,10 +2096,10 @@ func TestPodStore(t *testing.T) {
 				# HELP kube_pod_init_container_resource_requests The number of requested request resource by an init container.
 				# TYPE kube_pod_init_container_resource_limits gauge
 				# TYPE kube_pod_init_container_resource_requests gauge
-				kube_pod_init_container_resource_limits{container="pod2_initcon1",namespace="ns2",node="",pod="pod2",resource="cpu",uid="uid2",unit="core"} 0.4
-				kube_pod_init_container_resource_limits{container="pod2_initcon1",namespace="ns2",node="",pod="pod2",resource="memory",uid="uid2",unit="byte"} 3e+08
-				kube_pod_init_container_resource_requests{container="pod2_initcon1",namespace="ns2",node="",pod="pod2",resource="cpu",uid="uid2",unit="core"} 0.4
-				kube_pod_init_container_resource_requests{container="pod2_initcon1",namespace="ns2",node="",pod="pod2",resource="memory",uid="uid2",unit="byte"} 3e+08
+				kube_pod_init_container_resource_limits{container="pod2_initcon1",namespace="ns2",pod="pod2",resource="cpu",uid="uid2",unit="core"} 0.4
+				kube_pod_init_container_resource_limits{container="pod2_initcon1",namespace="ns2",pod="pod2",resource="memory",uid="uid2",unit="byte"} 3e+08
+				kube_pod_init_container_resource_requests{container="pod2_initcon1",namespace="ns2",pod="pod2",resource="cpu",uid="uid2",unit="core"} 0.4
+				kube_pod_init_container_resource_requests{container="pod2_initcon1",namespace="ns2",pod="pod2",resource="memory",uid="uid2",unit="byte"} 3e+08
 			`,
 			MetricNames: []string{
 				"kube_pod_init_container_resource_limits",
@@ -2045,13 +2108,11 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-					Labels: map[string]string{
-						"app": "example",
-					},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
+				Labels: map[string]string{
+					"app": "example",
 				},
 				Spec: v1.PodSpec{},
 			},
@@ -2065,44 +2126,36 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-					Labels: map[string]string{
-						"app": "example",
-					},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
+				Labels: map[string]string{
+					"app": "example",
 				},
 				Spec: v1.PodSpec{
 					Volumes: []v1.Volume{
 						{
 							Name: "myvol",
-							VolumeSource: v1.VolumeSource{
-								PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{
-									ClaimName: "claim1",
-									ReadOnly:  false,
-								},
+							PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{
+								ClaimName: "claim1",
+								ReadOnly:  false,
 							},
 						},
 						{
 							Name: "my-readonly-vol",
-							VolumeSource: v1.VolumeSource{
-								PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{
-									ClaimName: "claim2",
-									ReadOnly:  true,
-								},
+							PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{
+								ClaimName: "claim2",
+								ReadOnly:  true,
 							},
 						},
 						{
-							Name:         "my-ephemeral-vol",
-							VolumeSource: v1.VolumeSource{Ephemeral: &v1.EphemeralVolumeSource{}},
+							Name:      "my-ephemeral-vol",
+							Ephemeral: &v1.EphemeralVolumeSource{},
 						},
 						{
 							Name: "not-pvc-vol",
-							VolumeSource: v1.VolumeSource{
-								EmptyDir: &v1.EmptyDirVolumeSource{
-									Medium: "memory",
-								},
+							EmptyDir: &v1.EmptyDirVolumeSource{
+								Medium: "memory",
 							},
 						},
 					},
@@ -2128,13 +2181,11 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-					Labels: map[string]string{
-						"app": "example",
-					},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
+				Labels: map[string]string{
+					"app": "example",
 				},
 				Spec: v1.PodSpec{
 					RuntimeClassName: &runtimeclass,
@@ -2151,13 +2202,11 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-					Labels: map[string]string{
-						"app": "example",
-					},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
+				Labels: map[string]string{
+					"app": "example",
 				},
 				Spec: v1.PodSpec{},
 			},
@@ -2173,13 +2222,11 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-					Labels: map[string]string{
-						"app": "example",
-					},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
+				Labels: map[string]string{
+					"app": "example",
 				},
 				Spec: v1.PodSpec{},
 			},
@@ -2195,11 +2242,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-				},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
 				Spec: v1.PodSpec{
 					NodeSelector: map[string]string{
 						"a": "b",
@@ -2218,11 +2263,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod2",
-					Namespace: "ns1",
-					UID:       "uid6",
-				},
+				Name:      "pod2",
+				Namespace: "ns1",
+				UID:       "uid6",
 				Spec: v1.PodSpec{
 					NodeSelector: map[string]string{
 						"kubernetes.io/os":                 "linux",
@@ -2242,13 +2285,11 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-					Annotations: map[string]string{
-						"app": "example",
-					},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
+				Annotations: map[string]string{
+					"app": "example",
 				},
 				Spec: v1.PodSpec{},
 			},
@@ -2264,11 +2305,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-				},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
 				Spec: v1.PodSpec{
 					Tolerations: []v1.Toleration{
 						{
@@ -2312,11 +2351,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-				},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
 				Spec: v1.PodSpec{
 					ServiceAccountName: "service-account-name",
 				},
@@ -2332,11 +2369,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod1",
-					Namespace: "ns1",
-					UID:       "uid1",
-				},
+				Name:      "pod1",
+				Namespace: "ns1",
+				UID:       "uid1",
 				Spec: v1.PodSpec{
 					SchedulerName: "scheduler1",
 				},
@@ -2352,11 +2387,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod8",
-					Namespace: "ns8",
-					UID:       "uid8",
-				},
+				Name:      "pod8",
+				Namespace: "ns8",
+				UID:       "uid8",
 				Spec: v1.PodSpec{
 					InitContainers: []v1.Container{
 						{
@@ -2406,11 +2439,9 @@ func TestPodStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "pod9",
-					Namespace: "ns9",
-					UID:       "uid9",
-				},
+				Name:      "pod9",
+				Namespace: "ns9",
+				UID:       "uid9",
 				Spec: v1.PodSpec{
 					InitContainers: []v1.Container{
 						{
@@ -2465,23 +2496,18 @@ func TestPodStore(t *testing.T) {
 	for i, c := range cases {
 		c.Func = generator.ComposeMetricGenFuncs(podMetricFamilies(c.AllowAnnotationsList, c.AllowLabelsList))
 		c.Headers = generator.ExtractMetricFamilyHeaders(podMetricFamilies(c.AllowAnnotationsList, c.AllowLabelsList))
+		c.FamilyGens = podMetricFamilies(c.AllowAnnotationsList, c.AllowLabelsList)
 		if err := c.run(); err != nil {
 			t.Errorf("unexpected collecting result in %vth run:\n%s", i, err)
 		}
 	}
 }
 
-func BenchmarkPodStore(b *testing.B) {
-	b.ReportAllocs()
-
-	f := generator.ComposeMetricGenFuncs(podMetricFamilies(nil, nil))
-
-	pod := &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pod1",
-			Namespace: "ns1",
-			UID:       "uid1",
-		},
+func benchmarkPod() *v1.Pod {
+	return &v1.Pod{
+		Name:      "pod1",
+		Namespace: "ns1",
+		UID:       "uid1",
 		Spec: v1.PodSpec{
 			Containers: []v1.Container{
 				{
@@ -2563,12 +2589,36 @@ func BenchmarkPodStore(b *testing.B) {
 			},
 		},
 	}
+}
+
+func BenchmarkPodStore(b *testing.B) {
+	b.ReportAllocs()
+
+	f := generator.ComposeMetricGenFuncs(podMetricFamilies(nil, nil))
+	pod := benchmarkPod()
 
 	expectedFamilies := 60
 	for n := 0; n < b.N; n++ {
 		families := f(pod)
 		if len(families) != expectedFamilies {
 			b.Fatalf("expected %d but got %v", expectedFamilies, len(families))
+		}
+	}
+}
+
+// BenchmarkPodStoreRender generates and renders the families of a pod, as the
+// store does on every event.
+func BenchmarkPodStoreRender(b *testing.B) {
+	b.ReportAllocs()
+
+	f := generator.ComposeMetricGenFuncs(podMetricFamilies(nil, nil))
+	pod := benchmarkPod()
+
+	var buf []byte
+	for b.Loop() {
+		buf = buf[:0]
+		for _, family := range f(pod) {
+			buf = family.(interface{ AppendBytes([]byte) []byte }).AppendBytes(buf)
 		}
 	}
 }
@@ -2729,11 +2779,9 @@ func TestKubePodTolerations_DeduplicatesDuplicateEntries_WithTolerationSeconds(t
 	secondsKey2 := int64(0)
 
 	pod := &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "dup-tolerations-pod-ts",
-			Namespace: "default",
-			UID:       "testuid-ts",
-		},
+		Name:      "dup-tolerations-pod-ts",
+		Namespace: "default",
+		UID:       "testuid-ts",
 		Spec: v1.PodSpec{
 			Tolerations: []v1.Toleration{
 				{

@@ -33,6 +33,7 @@ type ListWatchMetrics struct {
 	ListRequestsTotal  *prometheus.CounterVec
 	ListObjectsLimit   *prometheus.GaugeVec
 	ListObjectsCurrent *prometheus.GaugeVec
+	ObjectsDropped     *prometheus.CounterVec
 }
 
 // NewListWatchMetrics takes in a prometheus registry and initializes
@@ -65,6 +66,13 @@ func NewListWatchMetrics(r prometheus.Registerer) *ListWatchMetrics {
 			prometheus.GaugeOpts{
 				Name: "kube_state_metrics_list_objects_limit",
 				Help: "Number of resource list limit in kube-state-metrics",
+			},
+			[]string{"resource"},
+		),
+		ObjectsDropped: promauto.With(r).NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "kube_state_metrics_object_limit_dropped_total",
+				Help: "Number of add/update events for objects not stored because the object limit was reached",
 			},
 			[]string{"resource"},
 		),
@@ -127,20 +135,35 @@ func (i *InstrumentedListerWatcher) List(options metav1.ListOptions) (runtime.Ob
 		return nil, err
 	}
 
+	i.metrics.ListRequestsTotal.WithLabelValues("success", i.resource).Inc()
+
+	if i.limit == 0 {
+		return res, nil
+	}
+
 	list, err := meta.ExtractList(res)
 	if err != nil {
 		return nil, err
 	}
-	i.metrics.ListRequestsTotal.WithLabelValues("success", i.resource).Inc()
 
-	if i.limit > 0 {
-		if int64(len(list)) > i.limit {
-			meta.SetList(res, list[0:i.limit])
-			i.metrics.ListObjectsCurrent.WithLabelValues(i.resource).Set(float64(i.limit))
-		} else {
-			i.metrics.ListObjectsCurrent.WithLabelValues(i.resource).Set(float64(len(list)))
+	if int64(len(list)) > i.limit {
+		list = list[0:i.limit]
+		if err := meta.SetList(res, list); err != nil {
+			return nil, err
 		}
 	}
+
+	// options.Limit is a page size, not a total. cache.Reflector lists through
+	// pager.ListPager, which keeps requesting pages while the response carries a
+	// Continue token and concatenates them -- so truncating a page while leaving
+	// the token in place caps nothing, it just makes the pager fetch more pages.
+	// Drop the token so this response terminates the list.
+	if listMeta, err := meta.ListAccessor(res); err == nil {
+		listMeta.SetContinue("")
+		listMeta.SetRemainingItemCount(nil)
+	}
+
+	i.metrics.ListObjectsCurrent.WithLabelValues(i.resource).Set(float64(len(list)))
 
 	return res, nil
 
