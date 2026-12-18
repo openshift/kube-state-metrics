@@ -314,6 +314,53 @@ func TestLabelsAllowListSet(t *testing.T) {
 			Wanted: LabelsAllowList(map[string][]string{}),
 			err:    errLabelsAllowListFormat,
 		},
+		{
+			Desc:   "[invalid] missing closing bracket",
+			Value:  "pods=[app",
+			Wanted: LabelsAllowList(map[string][]string{}),
+			err:    errLabelsAllowListFormat,
+		},
+		{
+			Desc:   "[invalid] unstructured value",
+			Value:  "pods",
+			Wanted: LabelsAllowList(map[string][]string{}),
+			err:    errLabelsAllowListFormat,
+		},
+		{
+			Desc:   "[invalid] nested resource",
+			Value:  "pods=[a=[b]",
+			Wanted: LabelsAllowList(map[string][]string{}),
+			err:    errLabelsAllowListFormat,
+		},
+		{
+			Desc:   "[invalid] empty resource name",
+			Value:  "=[a]",
+			Wanted: LabelsAllowList(map[string][]string{}),
+			err:    errLabelsAllowListFormat,
+		},
+		{
+			Desc:   "[invalid] empty label",
+			Value:  "pods=[,a]",
+			Wanted: LabelsAllowList(map[string][]string{}),
+			err:    errLabelsAllowListFormat,
+		},
+		{
+			Desc:   "[invalid] double comma between resources",
+			Value:  "pods=[a],,nodes=[b]",
+			Wanted: LabelsAllowList(map[string][]string{}),
+			err:    errLabelsAllowListFormat,
+		},
+		{
+			Desc:   "[invalid] extra closing bracket",
+			Value:  "pods=[a]]",
+			Wanted: LabelsAllowList(map[string][]string{}),
+			err:    errLabelsAllowListFormat,
+		},
+		{
+			Desc:   "whitespace-only labels",
+			Value:  "pods=[ ]",
+			Wanted: LabelsAllowList(map[string][]string{"pods": {}}),
+		},
 
 		{
 			Desc:   "[invalid] no comma between metrics",
@@ -398,6 +445,65 @@ func TestLabelsAllowListSet(t *testing.T) {
 			Value:  "*=[somelabel/*-foo-*]",
 			Wanted: LabelsAllowList(map[string][]string{}),
 			err:    errLabelsAllowListMultipleWildcards,
+		},
+		{
+			// Used to panic: index out of range [12] with length 12.
+			Desc:  "multi-byte rune inside a label",
+			Value: "pods=[naïve]",
+			Wanted: LabelsAllowList(map[string][]string{
+				"pods": {
+					"naïve",
+				},
+			}),
+		},
+		{
+			// Used to yield "ö]" — the closing bracket was swallowed into the
+			// label because firstWordPos was a byte offset.
+			Desc:  "multi-byte rune in the last label",
+			Value: "pods=[a,ö]",
+			Wanted: LabelsAllowList(map[string][]string{
+				"pods": {
+					"a",
+					"ö",
+				},
+			}),
+		},
+		{
+			// Used to be rejected as malformed: the lookahead from '=' read one
+			// rune too far and saw 'a' instead of '['.
+			Desc:  "multi-byte rune in the resource name",
+			Value: "pöds=[a,b]",
+			Wanted: LabelsAllowList(map[string][]string{
+				"pöds": {
+					"a",
+					"b",
+				},
+			}),
+		},
+		{
+			// Same spurious rejection, triggered from the label side.
+			Desc:  "multi-byte rune in the first label",
+			Value: "pods=[ö,a]",
+			Wanted: LabelsAllowList(map[string][]string{
+				"pods": {
+					"ö",
+					"a",
+				},
+			}),
+		},
+		{
+			// Offsets drift further with 3- and 4-byte runes across resources.
+			Desc:  "multi-byte runes across multiple resources",
+			Value: "日本=[語,🙂/*],pods=[app]",
+			Wanted: LabelsAllowList(map[string][]string{
+				"日本": {
+					"語",
+					"🙂/*",
+				},
+				"pods": {
+					"app",
+				},
+			}),
 		},
 	}
 

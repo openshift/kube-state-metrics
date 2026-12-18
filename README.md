@@ -81,12 +81,12 @@ Generally, it is recommended to use the latest release of kube-state-metrics. If
 
 | kube-state-metrics | Kubernetes client-go Version |
 |--------------------|:----------------------------:|
-| **v2.16.0**        | v1.32                        |
 | **v2.17.0**        | v1.33                        |
 | **v2.18.0**        | v1.34                        |
 | **v2.19.0**        | v1.35                        |
 | **v2.20.0**        | v1.36                        |
-| **main**           | v1.36                        |
+| **v2.21.0**        | v1.37                        |
+| **main**           | v1.37                        |
 
 #### Resource group version compatibility
 
@@ -98,8 +98,8 @@ release.
 
 The latest container image can be found at:
 
-* `registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.20.0` (arch: `amd64`, `arm`, `arm64`, `ppc64le` and `s390x`)
-* [Multi-architecture images](https://explore.ggcr.dev/?image=registry.k8s.io%2Fkube-state-metrics%2Fkube-state-metrics:v2.20.0)
+* `registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.21.0` (arch: `amd64`, `arm`, `arm64`, `ppc64le` and `s390x`)
+* [Multi-architecture images](https://explore.ggcr.dev/?image=registry.k8s.io%2Fkube-state-metrics%2Fkube-state-metrics:v2.21.0)
 
 ### Metrics Documentation
 
@@ -255,7 +255,7 @@ Sharding should be used carefully and additional monitoring should be set up in 
 
 #### Automated sharding
 
-Automatic sharding allows each shard to discover its nominal position when deployed in a StatefulSet which is useful for automatically configuring sharding. This is an experimental feature and may be broken or removed without notice.
+Automatic sharding allows each shard to discover its nominal position when deployed in a StatefulSet which is useful for automatically configuring sharding.
 
 To enable automated sharding, kube-state-metrics must be run by a `StatefulSet` and the pod name and namespace must be handed to the kube-state-metrics process via the `--pod` and `--pod-namespace` flags. Example manifests demonstrating the autosharding functionality can be found in [`/examples/autosharding`](./examples/autosharding).
 
@@ -309,6 +309,8 @@ spec:
               apiVersion: v1
               fieldPath: spec.nodeName
 ```
+
+These pods only need to list and watch pods, so the [daemonset sharding example](./examples/daemonsetsharding) runs them, and the deployment for unassigned pods below, under a dedicated `kube-state-metrics-shard` ServiceAccount whose ClusterRole only allows listing and watching pods, plus the token and subject access reviews needed for `--auth-filter`.
 
 To track metrics for unassigned pods, you need to add an additional deployment and set `--track-unscheduled-pods`, as shown in the following example:
 
@@ -398,6 +400,17 @@ The following healthcheck endpoints are available (`self` refers to the telemetr
 * `/readyz` (exposed on `self`): Returns a 200 status code if the application is ready to accept requests and expose metrics. We recommend using this for the readiness probe.
 
 Note that it is discouraged to use the telemetry metrics endpoint for any probe when proxying the exposition data.
+
+#### Graceful shutdown
+
+On `SIGTERM`, kube-state-metrics first keeps serving for `--shutdown-delay`
+(default `0s`), so that Prometheus' service discovery stops scraping the pod
+before it goes away. It then stops accepting connections, gives in-flight
+scrapes up to 3 seconds to finish, and only then stops its informers. The
+delay is off by default; a few seconds, for example `--shutdown-delay=5s`,
+is usually enough. Keep the delay plus those 3 seconds below the pod's
+`terminationGracePeriodSeconds` (30 seconds by default). Configuration
+reloads do not wait for the delay.
 
 #### Limited privileges environment
 

@@ -18,6 +18,7 @@ package customresourcestate
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 
 	"k8s.io/kube-state-metrics/v2/pkg/metric"
@@ -34,6 +35,13 @@ import (
 // customResourceState is used to prefix the auto-generated GVK labels as well as an appendix for the metric itself
 // if no custom metric name is defined
 const customResourceState string = "customresource"
+
+// The GVK labels added to every custom resource metric.
+const (
+	gvkGroupLabel   = customResourceState + "_group"
+	gvkVersionLabel = customResourceState + "_version"
+	gvkKindLabel    = customResourceState + "_kind"
+)
 
 // Metrics is the top level configuration object.
 type Metrics struct {
@@ -113,18 +121,10 @@ func (l Labels) Merge(other Labels) Labels {
 	common := make(map[string]string)
 	paths := make(map[string][]string)
 
-	for k, v := range l.CommonLabels {
-		common[k] = v
-	}
-	for k, v := range l.LabelsFromPath {
-		paths[k] = v
-	}
-	for k, v := range other.CommonLabels {
-		common[k] = v
-	}
-	for k, v := range other.LabelsFromPath {
-		paths[k] = v
-	}
+	maps.Copy(common, l.CommonLabels)
+	maps.Copy(paths, l.LabelsFromPath)
+	maps.Copy(common, other.CommonLabels)
+	maps.Copy(paths, other.LabelsFromPath)
 	return Labels{
 		CommonLabels:   common,
 		LabelsFromPath: paths,
@@ -166,7 +166,7 @@ type Metric struct {
 
 // ConfigDecoder is for use with FromConfig.
 type ConfigDecoder interface {
-	Decode(v interface{}) (err error)
+	Decode(v any) (err error)
 }
 
 // FromConfig decodes a configuration source into a slice of `customresource.RegistryFactory` that are ready to use.

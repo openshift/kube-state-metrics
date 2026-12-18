@@ -32,11 +32,9 @@ func TestNetworkPolicyStore(t *testing.T) {
 	cases := []generateMetricsTestCase{
 		{
 			Obj: &networkingv1.NetworkPolicy{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "netpol1",
-					Namespace:         "ns1",
-					CreationTimestamp: metav1StartTime,
-				},
+				Name:              "netpol1",
+				Namespace:         "ns1",
+				CreationTimestamp: metav1StartTime,
 				Spec: networkingv1.NetworkPolicySpec{
 					Ingress: []networkingv1.NetworkPolicyIngressRule{
 						{},
@@ -64,6 +62,7 @@ func TestNetworkPolicyStore(t *testing.T) {
 	}
 	for i, c := range cases {
 		c.Func = generator.ComposeMetricGenFuncs(networkPolicyMetricFamilies(nil, nil))
+		c.FamilyGens = networkPolicyMetricFamilies(nil, nil)
 		if err := c.run(); err != nil {
 			t.Errorf("unexpected collecting result in %dth run:\n%s", i, err)
 		}

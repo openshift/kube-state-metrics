@@ -280,13 +280,20 @@ func TestDefaultCollectorMetricsAvailable(t *testing.T) {
 
 	resources := map[string]struct{}{}
 	nonDefaultResources := map[string]bool{
-		"clusterrole":        true,
-		"clusterrolebinding": true,
-		"endpoint":           true,
-		"ingressclass":       true,
-		"role":               true,
-		"rolebinding":        true,
-		"serviceaccount":     true,
+		"clusterrole":           true,
+		"clusterrolebinding":    true,
+		"clustertrustbundle":    true,
+		"deviceclass":           true,
+		"devicetaintrule":       true,
+		"endpoint":              true,
+		"ingressclass":          true,
+		"resourceclaim":         true,
+		"resourceclaimtemplate": true,
+		"resourceslice":         true,
+		"role":                  true,
+		"rolebinding":           true,
+		"serviceaccount":        true,
+		"volumeattributesclass": true,
 	}
 	nonResources := map[string]bool{
 		"builder":   true,

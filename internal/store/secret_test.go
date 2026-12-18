@@ -31,13 +31,31 @@ func TestSecretStore(t *testing.T) {
 	metav1StartTime := metav1.Unix(int64(startTime), 0)
 	cases := []generateMetricsTestCase{
 		{
+			// A full wildcard does not expose kubectl's last-applied-configuration.
+			AllowAnnotationsList: []string{"*"},
 			Obj: &v1.Secret{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:            "secret1",
-					Namespace:       "ns1",
-					ResourceVersion: "000000",
+				Name:            "secret0",
+				Namespace:       "ns1",
+				ResourceVersion: "000000",
+				Type:            v1.SecretTypeOpaque,
+				Annotations: map[string]string{
+					"team": "a",
+					"kubectl.kubernetes.io/last-applied-configuration": `{"apiVersion":"v1","data":{"key":"dmFsdWU="},"kind":"Secret"}`,
 				},
-				Type: v1.SecretTypeOpaque,
+			},
+			Want: `
+				# HELP kube_secret_annotations Kubernetes annotations converted to Prometheus labels.
+				# TYPE kube_secret_annotations gauge
+				kube_secret_annotations{annotation_team="a",namespace="ns1",secret="secret0"} 1
+`,
+			MetricNames: []string{"kube_secret_annotations"},
+		},
+		{
+			Obj: &v1.Secret{
+				Name:            "secret1",
+				Namespace:       "ns1",
+				ResourceVersion: "000000",
+				Type:            v1.SecretTypeOpaque,
 			},
 			Want: `
 				# HELP kube_secret_created [STABLE] Unix creation timestamp
@@ -61,13 +79,11 @@ func TestSecretStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Secret{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "secret2",
-					Namespace:         "ns2",
-					CreationTimestamp: metav1StartTime,
-					ResourceVersion:   "123456B",
-				},
-				Type: v1.SecretTypeServiceAccountToken,
+				Name:              "secret2",
+				Namespace:         "ns2",
+				CreationTimestamp: metav1StartTime,
+				ResourceVersion:   "123456B",
+				Type:              v1.SecretTypeServiceAccountToken,
 			},
 			Want: `
 				# HELP kube_secret_created [STABLE] Unix creation timestamp
@@ -91,14 +107,12 @@ func TestSecretStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Secret{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "secret3",
-					Namespace:         "ns3",
-					CreationTimestamp: metav1StartTime,
-					Labels:            map[string]string{"test-3": "test-3"},
-					ResourceVersion:   "0",
-				},
-				Type: v1.SecretTypeDockercfg,
+				Name:              "secret3",
+				Namespace:         "ns3",
+				CreationTimestamp: metav1StartTime,
+				Labels:            map[string]string{"test-3": "test-3"},
+				ResourceVersion:   "0",
+				Type:              v1.SecretTypeDockercfg,
 			},
 			Want: `
 				# HELP kube_secret_created [STABLE] Unix creation timestamp
@@ -123,18 +137,16 @@ func TestSecretStore(t *testing.T) {
 		},
 		{
 			Obj: &v1.Secret{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "secret4",
-					Namespace:         "ns4",
-					CreationTimestamp: metav1StartTime,
-					Labels:            map[string]string{"test-4": "test-4"},
-					ResourceVersion:   "0",
-					OwnerReferences: []metav1.OwnerReference{
-						{
-							Name:       "managed-secret4",
-							Kind:       "ManagedSecret",
-							Controller: &test,
-						},
+				Name:              "secret4",
+				Namespace:         "ns4",
+				CreationTimestamp: metav1StartTime,
+				Labels:            map[string]string{"test-4": "test-4"},
+				ResourceVersion:   "0",
+				OwnerReferences: []metav1.OwnerReference{
+					{
+						Name:       "managed-secret4",
+						Kind:       "ManagedSecret",
+						Controller: &test,
 					},
 				},
 				Type: v1.SecretTypeOpaque,
@@ -162,8 +174,9 @@ func TestSecretStore(t *testing.T) {
 		},
 	}
 	for i, c := range cases {
-		c.Func = generator.ComposeMetricGenFuncs(secretMetricFamilies(nil, nil))
-		c.Headers = generator.ExtractMetricFamilyHeaders(secretMetricFamilies(nil, nil))
+		c.Func = generator.ComposeMetricGenFuncs(secretMetricFamilies(c.AllowAnnotationsList, c.AllowLabelsList))
+		c.Headers = generator.ExtractMetricFamilyHeaders(secretMetricFamilies(c.AllowAnnotationsList, c.AllowLabelsList))
+		c.FamilyGens = secretMetricFamilies(c.AllowAnnotationsList, c.AllowLabelsList)
 		if err := c.run(); err != nil {
 			t.Errorf("unexpected collecting result in %vth run:\n%s", i, err)
 		}

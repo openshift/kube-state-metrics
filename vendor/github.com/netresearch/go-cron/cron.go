@@ -7,9 +7,11 @@ import (
 	"container/heap"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,6 +48,10 @@ var ErrNotRunning = errors.New("cron: scheduler is not running")
 // ErrCycleDetected is returned by AddDependency when the new edge would create a cycle.
 var ErrCycleDetected = errors.New("cron: dependency would create a cycle")
 
+// ErrInvalidRunInfo is returned by TriggerEntryWithInfo and
+// TriggerEntryWithInfoByName when the RunInfo carries no valid TriggerKind.
+var ErrInvalidRunInfo = errors.New("cron: invalid run info")
+
 // ErrInvalidCondition is returned by AddDependency when the trigger condition is not valid.
 var ErrInvalidCondition = errors.New("cron: invalid trigger condition")
 
@@ -69,10 +75,10 @@ type Cron struct {
 	chain       Chain
 	stop        chan struct{}
 	add         chan request[scheduleJobRequest, scheduleJobResponse]
-	remove      chan request[EntryID, struct{}]
+	remove      chan request[EntryID, *jobTracker]
 	update      chan request[updateScheduleRequest, error]
 	pause       chan request[pauseRequest, error]
-	trigger     chan request[EntryID, error]
+	trigger     chan request[triggerRequest, error]
 	snapshot    chan chan []Entry
 	entryLookup chan entryLookupRequest // O(1) single-entry lookup when running
 	nameLookup  chan nameLookupRequest  // O(1) entry lookup by name when running
@@ -86,7 +92,7 @@ type Cron struct {
 	clock       Clock
 	hooks       *ObservabilityHooks
 	maxEntries  int                // 0 means unlimited
-	entryCount  int64              // atomic counter for race-free limit checking
+	entryCount  atomic.Int64       // atomic counter for race-free limit checking
 	baseCtx     context.Context    // base context for all jobs
 	cancelCtx   context.CancelFunc // cancels baseCtx when Stop() is called
 
@@ -235,8 +241,9 @@ type Schedule interface {
 // to support backward time traversal. This is useful for detecting missed
 // executions or determining the last scheduled run time.
 //
-// Built-in schedules (SpecSchedule, ConstantDelaySchedule) implement this
-// interface. Custom Schedule implementations may optionally implement it.
+// Built-in schedules (SpecSchedule, ConstantDelaySchedule, AlignedSchedule,
+// UnionSchedule, TriggeredSchedule) implement this interface. Custom
+// Schedule implementations may optionally implement it.
 //
 // Use type assertion to check for support:
 //
@@ -359,6 +366,16 @@ type Entry struct {
 	// When true, the entry will be scheduled to run immediately upon registration.
 	runImmediately bool
 
+	// immediateDue is set while Next holds the run-immediately time, so the
+	// fire at that time is reported as TriggerImmediate, not as a fire of
+	// the schedule.
+	immediateDue bool
+
+	// fallBackRuns holds the scheduled times this entry fired in the first
+	// copy of a DST fall-back hour. The fall-back guard skips the second copy
+	// of exactly these times.
+	fallBackRuns []time.Time
+
 	// runOnce is an internal flag set by WithRunOnce().
 	// When true, the entry will be automatically removed after its first execution.
 	runOnce bool
@@ -384,6 +401,15 @@ type Entry struct {
 	// they must be executed via TriggerEntry or TriggerEntryByName.
 	// Visible in Entry snapshots.
 	Triggered bool
+
+	// Priority is the optional priority of the submitted Job. It breaks ties
+	// when multiple entries are due at the same time: the run loop starts
+	// higher-priority job goroutines first. Higher is better; the default is 0.
+	// The guarantee covers goroutine start order only — execution and completion
+	// order is decided by the Go scheduler, and chain wrappers such as Jitter or
+	// SkipIfStillRunning decouple it further. The dispatch order of entries due
+	// at the same time with the same priority is undefined.
+	Priority int
 
 	// entryCtx is a per-entry context derived from the Cron's baseCtx.
 	// It is canceled when the entry is removed or when its job is replaced
@@ -449,6 +475,23 @@ func (t *jobTracker) wait() {
 	}
 }
 
+// waitContext is wait bounded by ctx. It returns ctx.Err() if ctx is done
+// before the in-flight executions have finished, nil otherwise.
+func (t *jobTracker) waitContext(ctx context.Context) error {
+	t.mu.Lock()
+	ch := t.done // nil if idle
+	t.mu.Unlock()
+	if ch == nil {
+		return nil
+	}
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Valid returns true if this is not the zero entry.
 func (e Entry) Valid() bool { return e.ID != 0 }
 
@@ -491,10 +534,10 @@ func New(opts ...Option) *Cron {
 		snapshot:             make(chan chan []Entry),
 		entryLookup:          make(chan entryLookupRequest),
 		nameLookup:           make(chan nameLookupRequest),
-		remove:               make(chan request[EntryID, struct{}]),
+		remove:               make(chan request[EntryID, *jobTracker]),
 		update:               make(chan request[updateScheduleRequest, error]),
 		pause:                make(chan request[pauseRequest, error]),
-		trigger:              make(chan request[EntryID, error]),
+		trigger:              make(chan request[triggerRequest, error]),
 		running:              false,
 		runningMu:            sync.Mutex{},
 		logger:               DefaultLogger,
@@ -515,6 +558,9 @@ func New(opts ...Option) *Cron {
 	}
 	for _, opt := range opts {
 		opt(c)
+	}
+	if c.hooks != nil {
+		c.hooks = c.hooks.withPanicRecovery(c.logger)
 	}
 	// Create cancellable context derived from baseCtx (which may have been set by WithContext).
 	// cancelCtx is stored and called in Stop().
@@ -590,6 +636,10 @@ func WithTags(tags ...string) JobOption {
 //   - Schedule migration: preserving execution history when moving jobs between schedulers
 //   - Missed execution detection: combined with schedule analysis to detect missed runs
 //   - Process restarts: preserving interval-based job continuity across restarts
+//
+// Only the instant of prev counts: catch-up times are computed in the cron
+// location (or the spec's TZ=), so a last run time restored in UTC works as
+// well.
 //
 // Example:
 //
@@ -717,6 +767,30 @@ func WithPaused() JobOption {
 	}
 }
 
+// WithPriority sets the Priority of the entry. Priority breaks ties when
+// several entries are due at the same time: the run loop starts
+// higher-priority jobs first. Higher is better; the default is 0.
+//
+// The guarantee is limited to the order in which job goroutines are started.
+// Actual execution and completion order is decided by the Go scheduler, and
+// chain wrappers such as Jitter or SkipIfStillRunning decouple it further.
+//
+// Priority is applied at add time. UpdateEntry and UpdateSchedule preserve it;
+// UpsertJob's update path ignores JobOptions, which is the existing behavior
+// for every option.
+//
+// Example:
+//
+//	id1, _ := c.AddFunc("0 * * * *", criticalJob, cron.WithPriority(100))
+//	id2, _ := c.AddFunc("0 * * * *", normalJob, cron.WithPriority(50))
+//	id3, _ := c.AddFunc("0 * * * *", lowPriorityJob, cron.WithPriority(25))
+//	id4, _ := c.AddFunc("0 * * * *", defaultJob) // Default priority: 0.
+func WithPriority(p int) JobOption {
+	return func(e *Entry) {
+		e.Priority = p
+	}
+}
+
 // ValidateSpec validates a cron expression using this Cron instance's configured parser.
 // It returns nil if the spec is valid, or an error describing the problem.
 //
@@ -729,6 +803,12 @@ func WithPaused() JobOption {
 //	if err := c.ValidateSpec("0 30 * * * *"); err != nil {
 //	    return fmt.Errorf("invalid cron expression: %w", err)
 //	}
+//
+// A spec with H passes without a hash key if the parser is the built-in Parser
+// with the Hash option, because a named job provides the key; it is checked with
+// a stand-in key then. An unnamed job still needs the parser's key, and any other
+// ScheduleParser needs its own key. With StrictDays, a spec whose
+// validity depends on the chosen value can pass or fail for another key.
 func (c *Cron) ValidateSpec(spec string) error {
 	if c == nil {
 		return errors.New("cron: called ValidateSpec on nil Cron instance")
@@ -737,7 +817,49 @@ func (c *Cron) ValidateSpec(spec string) error {
 		return errors.New("cron: parser is nil; ensure cron.New is not configured with a nil parser")
 	}
 	_, err := c.parser.Parse(spec)
+	if errors.Is(err, errHashKeyRequired) {
+		// The name of the job is unknown here, and AddFunc accepts this spec
+		// for a named job.
+		_, err = c.parseNamed(spec, "validate")
+	}
 	return err
+}
+
+// parseNamed parses spec for the entry called name. With the built-in Parser,
+// the name is the hash key of a spec with an H expression; an unnamed entry
+// uses the parser's own key. Any other ScheduleParser gets Parse: a type
+// assertion on ParseWithHashKey would also match a wrapper that embeds Parser
+// and bypass the wrapper's own Parse.
+func (c *Cron) parseNamed(spec, name string) (Schedule, error) {
+	if name == "" || !containsHashExpr(strings.Fields(spec)) {
+		return c.parser.Parse(spec)
+	}
+	switch p := c.parser.(type) {
+	case Parser:
+		return p.ParseWithHashKey(spec, name)
+	case *Parser:
+		return p.ParseWithHashKey(spec, name)
+	}
+	return c.parser.Parse(spec)
+}
+
+// parseWithOptions parses spec for a job created with opts. A spec without an
+// H expression needs no name, so its options are not evaluated here.
+func (c *Cron) parseWithOptions(spec string, opts []JobOption) (Schedule, error) {
+	if !containsHashExpr(strings.Fields(spec)) {
+		return c.parser.Parse(spec)
+	}
+	return c.parseNamed(spec, extractName(opts))
+}
+
+// parseForEntry parses spec for the existing entry id.
+// It returns ErrEntryNotFound if no entry with the given id exists.
+func (c *Cron) parseForEntry(id EntryID, spec string) (Schedule, error) {
+	e := c.Entry(id)
+	if !e.Valid() {
+		return nil, ErrEntryNotFound
+	}
+	return c.parseNamed(spec, e.Name)
 }
 
 // AddFunc adds a func to the Cron to be run on the given schedule.
@@ -787,10 +909,14 @@ func (c *Cron) AddOnceJob(spec string, cmd Job, opts ...JobOption) (EntryID, err
 //
 //	c.AddJob("@every 1h", myJob, cron.WithName("my-job"), cron.WithTags("critical"))
 //
+// The name of a named job is the hash key of its H expressions, so named jobs
+// with the same H spec are spread over the field. This needs the built-in
+// Parser; another ScheduleParser gets Parse.
+//
 // Returns ErrMaxEntriesReached if the maximum entry limit has been reached.
 // Returns ErrDuplicateName if a name is provided and already exists.
 func (c *Cron) AddJob(spec string, cmd Job, opts ...JobOption) (EntryID, error) {
-	schedule, err := c.parser.Parse(spec)
+	schedule, err := c.parseWithOptions(spec, opts)
 	if err != nil {
 		return 0, err
 	}
@@ -877,7 +1003,7 @@ func (c *Cron) scheduleJob(schedule Schedule, cmd Job, opts ...JobOption) (Entry
 	defer func() {
 		if countIncremented {
 			// Error path - decrement the count we incremented
-			atomic.AddInt64(&c.entryCount, -1)
+			c.entryCount.Add(-1)
 		}
 	}()
 
@@ -896,7 +1022,9 @@ func (c *Cron) scheduleJob(schedule Schedule, cmd Job, opts ...JobOption) (Entry
 
 	// Apply job options
 	for _, opt := range opts {
-		opt(entry)
+		if opt != nil {
+			opt(entry)
+		}
 	}
 
 	// Mark entry as triggered if using a TriggeredSchedule
@@ -971,15 +1099,65 @@ func (c *Cron) Entry(id EntryID) Entry {
 
 // Remove an entry from being run in the future.
 func (c *Cron) Remove(id EntryID) {
+	c.removeTracked(id)
+}
+
+// removeTracked removes the entry and returns its job tracker, or nil if no
+// entry has the given ID. The tracker is taken in the same step that removes
+// the entry, so it covers every invocation that started before the removal;
+// no invocation of the entry can start after it.
+func (c *Cron) removeTracked(id EntryID) *jobTracker {
 	c.runningMu.Lock()
 	defer c.runningMu.Unlock()
 	if c.running {
-		req := makeReq[EntryID, struct{}](id)
+		req := makeReq[EntryID, *jobTracker](id)
 		c.remove <- req
-		<-req.reply
-	} else {
-		c.removeEntry(id)
+		return <-req.reply
 	}
+	return c.removeEntry(id)
+}
+
+// RemoveAndWait removes the entry with the given ID and blocks until every
+// invocation of it that was in flight at the removal has returned, or until
+// ctx is done.
+//
+// Removing the entry cancels its per-entry context, so a job that implements
+// JobWithContext sees the cancellation and can stop early. The wait happens
+// outside the run loop and holds no lock, so other entries keep running.
+//
+// Returns ErrEntryNotFound if no entry has the given ID, ctx.Err() if ctx is
+// done before the invocations have returned (the entry is removed either way),
+// and nil otherwise. ErrEntryNotFound does not mean that nothing runs: a
+// run-once entry leaves the schedule when it is dispatched, and an entry
+// removed with Remove is gone too, while an invocation of either can still be
+// running. Neither can be waited for.
+//
+//	if err := cr.RemoveAndWait(ctx, id); errors.Is(err, context.DeadlineExceeded) {
+//	    // an invocation is still running after ctx expired
+//	}
+func (c *Cron) RemoveAndWait(ctx context.Context, id EntryID) error {
+	tracker := c.removeTracked(id)
+	if tracker == nil {
+		return ErrEntryNotFound
+	}
+	return tracker.waitContext(ctx)
+}
+
+// RemoveByNameAndWait is the named variant of RemoveAndWait. It removes the
+// entry with the given name and blocks until every invocation of it that was
+// in flight at the removal has returned, or until ctx is done.
+//
+// Unlike RemoveByName followed by WaitForJobByName, it can wait: the removal
+// deletes the name, so a lookup by name afterwards no longer finds the entry.
+//
+// Returns ErrEntryNotFound if no entry has the given name, with the same
+// caveat as RemoveAndWait.
+func (c *Cron) RemoveByNameAndWait(ctx context.Context, name string) error {
+	entry := c.EntryByName(name)
+	if !entry.Valid() {
+		return ErrEntryNotFound
+	}
+	return c.RemoveAndWait(ctx, entry.ID)
 }
 
 // Start the cron scheduler in its own goroutine, or no-op if already started.
@@ -1014,8 +1192,11 @@ func (c *Cron) scheduleEntryNext(entry *Entry, now time.Time) {
 	if entry.runImmediately {
 		entry.Next = now
 		entry.runImmediately = false // Clear flag after use
+		entry.immediateDue = true
 	} else {
+		entry.immediateDue = false
 		entry.Next = entry.Schedule.Next(now)
+		c.skipFallBackRepeats(entry)
 	}
 }
 
@@ -1030,10 +1211,138 @@ func (c *Cron) scheduleLocation(sched Schedule) *time.Location {
 	return c.location
 }
 
+// isFallBackRepeat reports whether next repeats the wall-clock time of prev
+// on a DST fall-back day. A UnionSchedule is checked per member, each in its
+// own location: next is skipped only if every member that fires at next
+// repeats there. A member in another zone, or without one, keeps its own
+// guard, and a member whose regular time coincides with another member's
+// repeat still runs.
+//
+// An interval (@every) is exempt: one interval after 01:30 EDT is 01:30 EST,
+// a regular run that only shows the same wall-clock time.
+//
+// A spec that also matches the wall-clock time one repeat length before or
+// after next runs in every such stretch of the day, for example every 5
+// minutes or every hour. Its second copy is a regular run, so it is exempt
+// too: "*/5 0-6 * * *" and "0 * * * *" keep their rhythm through both copies.
+// Any other spec runs each wall-clock time once: it also skips next when the
+// entry fired that time in the first copy (fired), so "0,30 1 * * *" runs
+// 01:00 and 01:30 once each (issue #446) and "0 */2 * * *" keeps its two-hour
+// spacing.
+func (c *Cron) isFallBackRepeat(sched Schedule, fired []time.Time, prev, next time.Time) bool {
+	var u *UnionSchedule
+	switch s := sched.(type) {
+	case ConstantDelaySchedule, *ConstantDelaySchedule, AlignedSchedule, *AlignedSchedule:
+		return false
+	case *SpecSchedule:
+		loc := c.scheduleLocation(s)
+		repeated := secondCopyRepeat(next, loc)
+		if repeated == 0 || recursAcrossRepeat(s, next.In(loc), repeated) {
+			return false
+		}
+		return isDSTFallBackDuplicate(prev, next, loc) || slices.ContainsFunc(fired, next.Add(-repeated).Equal)
+	case *UnionSchedule:
+		u = s
+	default:
+		return isDSTFallBackDuplicate(prev, next, c.scheduleLocation(sched))
+	}
+	repeat := false
+	for _, s := range u.Schedules {
+		if !firesAt(s, next) {
+			continue
+		}
+		if !c.isFallBackRepeat(s, fired, prev, next) {
+			return false
+		}
+		repeat = true
+	}
+	return repeat
+}
+
+// secondCopyRepeat returns how long the clock repeats when next lies in the
+// second copy of a DST fall-back period in loc (one hour in most zones, 30
+// minutes on Lord Howe Island, two hours on Antarctica/Troll), and zero
+// otherwise.
+func secondCopyRepeat(next time.Time, loc *time.Location) time.Duration {
+	if next.IsZero() || loc == nil {
+		return 0
+	}
+	tr, _ := next.In(loc).ZoneBounds()
+	if tr.IsZero() {
+		return 0
+	}
+	_, before := tr.Add(-time.Nanosecond).In(loc).Zone()
+	_, after := tr.In(loc).Zone()
+	repeated := time.Duration(before-after) * time.Second
+	if repeated <= 0 || !next.Before(tr.Add(repeated)) {
+		return 0
+	}
+	return repeated
+}
+
+// recursAcrossRepeat reports whether s also matches the wall-clock time of
+// next shifted by repeated in either direction, on a calendar without DST.
+// Such a spec runs at least once in every stretch of that length around next,
+// so the second copy of the clock holds a regular run of it.
+func recursAcrossRepeat(s *SpecSchedule, next time.Time, repeated time.Duration) bool {
+	wall := time.Date(next.Year(), next.Month(), next.Day(), next.Hour(), next.Minute(), next.Second(), 0, time.UTC)
+	return s.matchesWall(wall.Add(-repeated)) || s.matchesWall(wall.Add(repeated))
+}
+
+// inFallBackFirstCopy reports whether t lies in the first copy of a DST
+// fall-back hour in loc: the wall-clock time t shows comes again after the
+// next zone transition.
+func inFallBackFirstCopy(t time.Time, loc *time.Location) bool {
+	if t.IsZero() || loc == nil {
+		return false
+	}
+	_, end := t.In(loc).ZoneBounds()
+	if end.IsZero() {
+		return false
+	}
+	_, before := t.In(loc).Zone()
+	_, after := end.In(loc).Zone()
+	repeated := time.Duration(before-after) * time.Second
+	return repeated > 0 && !t.Before(end.Add(-repeated))
+}
+
+// recordFallBackRun adds the scheduled time e just fired (e.Prev) to
+// e.fallBackRuns.
+func (c *Cron) recordFallBackRun(e *Entry) {
+	e.fallBackRuns = c.addFallBackRun(e.Schedule, e.fallBackRuns, e.Prev)
+}
+
+// addFallBackRun returns runs with the fired time t added when t lies in the
+// first copy of a fall-back hour in the location of sched, or of any member
+// of a union. Records from an earlier transition are dropped.
+func (c *Cron) addFallBackRun(sched Schedule, runs []time.Time, t time.Time) []time.Time {
+	locs := []*time.Location{c.scheduleLocation(sched)}
+	if u, ok := sched.(*UnionSchedule); ok {
+		locs = locs[:0]
+		for _, s := range u.Schedules {
+			locs = append(locs, c.scheduleLocation(s))
+		}
+	}
+	if !slices.ContainsFunc(locs, func(loc *time.Location) bool { return inFallBackFirstCopy(t, loc) }) {
+		return runs
+	}
+	// A repeated hour lasts at most two hours; older records belong to an
+	// earlier transition.
+	if len(runs) > 0 && runs[len(runs)-1].Before(t.Add(-3*time.Hour)) {
+		runs = nil
+	}
+	return append(runs, t)
+}
+
+// firesAt reports whether s has an activation at exactly t.
+func firesAt(s Schedule, t time.Time) bool {
+	return !t.IsZero() && s.Next(t.Add(-time.Nanosecond)).Equal(t)
+}
+
 // isDSTFallBackDuplicate detects when the next scheduled time is the second
 // occurrence of the same wall-clock time as the previous execution, which
 // happens during DST fall-back transitions when clocks repeat an hour.
-// Used by postDispatchScheduled to prevent duplicate job execution (see ADR-016).
+// Used by the fall-back guard, skipFallBackRepeats (see ADR-016).
 func isDSTFallBackDuplicate(prev, next time.Time, loc *time.Location) bool {
 	if prev.IsZero() || next.IsZero() || loc == nil {
 		return false
@@ -1059,12 +1368,15 @@ func (c *Cron) handleTimeBackwards(now time.Time) {
 	entriesCopy := make([]*Entry, len(c.entries))
 	copy(entriesCopy, c.entries)
 	for _, e := range entriesCopy {
-		if !e.Prev.IsZero() && e.Prev.After(now) {
-			e.Next = e.Schedule.Next(now)
-			c.entries.Update(e)
-			c.logger.Info("reschedule", "reason", "time moved backwards",
-				"entry", e.ID, "prev", e.Prev, "now", now, "next", e.Next)
+		if e.Prev.IsZero() || !e.Prev.After(now) {
+			continue
 		}
+		e.immediateDue = false
+		e.Next = e.Schedule.Next(now)
+		c.skipFallBackRepeats(e)
+		c.entries.Update(e)
+		c.logger.Info("reschedule", "reason", "time moved backwards",
+			"entry", e.ID, "prev", e.Prev, "now", now, "next", e.Next)
 	}
 }
 
@@ -1083,24 +1395,33 @@ func (c *Cron) postDispatchScheduled(e *Entry, now time.Time) {
 		return
 	}
 
+	c.recordFallBackRun(e)
 	e.Next = e.Schedule.Next(now)
-	// DST fall-back guard: if Next() returned the second occurrence of the
-	// same wall-clock time we just fired (e.Prev), skip it to prevent
-	// duplicate execution during repeated hours. See ADR-016.
-	loc := c.scheduleLocation(e.Schedule)
-	if isDSTFallBackDuplicate(e.Prev, e.Next, loc) {
-		skipped := e.Next
-		e.Next = e.Schedule.Next(e.Next)
-		c.logger.Info("skip-dst-duplicate", "entry", e.ID,
-			"prev", e.Prev.In(loc), "skipped", skipped.In(loc), "next", e.Next.In(loc))
-		if e.Next.IsZero() {
-			c.logger.Error(errors.New("schedule exhausted after DST skip"),
-				"schedule-exhausted", "entry", e.ID, "skipped", skipped.In(loc))
-		}
-	}
+	c.skipFallBackRepeats(e)
 	c.hooks.callOnSchedule(e.ID, e.Job, e.Next)
 	c.entries.Update(e)
 	c.logger.Info("run", "now", now, "entry", e.ID, "next", e.Next)
+}
+
+// skipFallBackRepeats is the DST fall-back guard: while e.Next is the second
+// occurrence of a wall-clock time that already ran, it advances e.Next, so a
+// repeated hour does not run a job twice. A spec can have several such times
+// in a row (*/20 1 * * *). See ADR-016.
+func (c *Cron) skipFallBackRepeats(e *Entry) {
+	if !c.isFallBackRepeat(e.Schedule, e.fallBackRuns, e.Prev, e.Next) {
+		return
+	}
+	loc := c.scheduleLocation(e.Schedule)
+	skipped, count := e.Next, 0
+	for ; c.isFallBackRepeat(e.Schedule, e.fallBackRuns, e.Prev, e.Next); count++ {
+		e.Next = e.Schedule.Next(e.Next)
+	}
+	c.logger.Info("skip-dst-duplicate", "entry", e.ID, "prev", e.Prev.In(loc),
+		"skipped", skipped.In(loc), "count", count, "next", e.Next.In(loc))
+	if e.Next.IsZero() {
+		c.logger.Error(errors.New("schedule exhausted after DST skip"),
+			"schedule-exhausted", "entry", e.ID, "skipped", skipped.In(loc))
+	}
 }
 
 // postDispatchTriggered handles run-once removal after a manually triggered
@@ -1128,7 +1449,9 @@ func (c *Cron) processDueEntries(now time.Time) {
 
 		// Skip paused entries: reschedule without executing.
 		if e.Paused {
+			e.immediateDue = false
 			e.Next = e.Schedule.Next(now)
+			c.skipFallBackRepeats(e)
 			c.hooks.callOnSchedule(e.ID, e.Job, e.Next)
 			c.entries.Update(e)
 			c.logger.Info("skipped-paused", "now", now, "entry", e.ID, "next", e.Next)
@@ -1136,12 +1459,17 @@ func (c *Cron) processDueEntries(now time.Time) {
 		}
 
 		scheduledTime := e.Next
+		kind := TriggerScheduled
+		if e.immediateDue {
+			kind = TriggerImmediate
+			e.immediateDue = false
+		}
 
 		// If this entry has dependents, start a workflow execution.
 		if len(c.parentToChildren[e.ID]) > 0 {
-			c.startWorkflowExecution(e, scheduledTime)
+			c.startWorkflowExecution(e, scheduledTime, kind)
 		} else {
-			c.startJob(e.entryCtx, e.running, e.ID, e.Job, e.WrappedJob, scheduledTime)
+			c.startJob(e.entryCtx, e.running, e.ID, e.Job, e.WrappedJob, RunInfo{ScheduledTime: scheduledTime, Trigger: kind})
 		}
 		e.Prev = e.Next
 		c.postDispatchScheduled(e, now)
@@ -1236,8 +1564,7 @@ func (c *Cron) run() {
 				id := req.value
 				timer.Stop()
 				now = c.now()
-				c.removeEntry(id)
-				req.reply <- struct{}{}
+				req.reply <- c.removeEntry(id)
 				c.logger.Info("removed", "entry", id)
 
 			case req := <-c.update:
@@ -1323,24 +1650,26 @@ func (c *Cron) run() {
 // per-entry context, allowing the job to receive cancellation signals when the entry
 // is removed, its job is replaced, or Stop() is called (which cancels baseCtx,
 // cascading to all entry contexts).
-func (c *Cron) startJob(entryCtx context.Context, entryRunning *jobTracker, entryID EntryID, originalJob, wrappedJob Job, scheduledTime time.Time) {
-	c.startJobWithExecution(entryCtx, entryRunning, entryID, originalJob, wrappedJob, scheduledTime, "")
+func (c *Cron) startJob(entryCtx context.Context, entryRunning *jobTracker, entryID EntryID, originalJob, wrappedJob Job, info RunInfo) {
+	c.startJobWithExecution(entryCtx, entryRunning, entryID, originalJob, wrappedJob, info, "")
 }
 
-func (c *Cron) startJobWithExecution(entryCtx context.Context, entryRunning *jobTracker, entryID EntryID, originalJob, wrappedJob Job, scheduledTime time.Time, executionID string) {
+func (c *Cron) startJobWithExecution(entryCtx context.Context, entryRunning *jobTracker, entryID EntryID, originalJob, wrappedJob Job, info RunInfo, executionID string) {
 	c.jobWaiter.Add(1)
 	entryRunning.start()
 
-	runCtx := entryCtx
+	runCtx := context.WithValue(entryCtx, runInfoContextKey{}, info)
+	var skipped atomic.Bool
 	if executionID != "" {
-		runCtx = context.WithValue(entryCtx, workflowContextKey{}, executionID)
+		runCtx = context.WithValue(runCtx, workflowContextKey{}, executionID)
+		runCtx = context.WithValue(runCtx, runSkippedKey{}, &skipped)
 	}
 
 	go func() {
 		defer c.jobWaiter.Done()
 		defer entryRunning.finish()
 
-		c.hooks.callOnJobStart(entryID, originalJob, scheduledTime)
+		c.hooks.callOnJobStart(entryID, originalJob, info.ScheduledTime)
 
 		start := c.clock.Now()
 		var recovered any
@@ -1364,6 +1693,7 @@ func (c *Cron) startJobWithExecution(entryCtx context.Context, entryRunning *job
 			case c.jobDone <- jobDoneEvent{
 				EntryID:     entryID,
 				Panicked:    recovered != nil,
+				Skipped:     skipped.Load(),
 				PanicValue:  recovered,
 				ExecutionID: executionID,
 			}:
@@ -1387,9 +1717,12 @@ func (c *Cron) processWorkflowEvent(event jobDoneEvent) {
 		return
 	}
 
-	if event.Panicked {
+	switch {
+	case event.Panicked:
 		exec.Results[event.EntryID] = ResultFailure
-	} else {
+	case event.Skipped:
+		exec.Results[event.EntryID] = ResultSkipped
+	default:
 		exec.Results[event.EntryID] = ResultSuccess
 	}
 
@@ -1459,7 +1792,7 @@ func (c *Cron) triggerWorkflowChild(exec *WorkflowExecution, childID EntryID) {
 	}
 
 	now := c.now()
-	c.startJobWithExecution(entry.entryCtx, entry.running, entry.ID, entry.Job, entry.WrappedJob, now, exec.ID)
+	c.startJobWithExecution(entry.entryCtx, entry.running, entry.ID, entry.Job, entry.WrappedJob, RunInfo{ScheduledTime: now, Trigger: TriggerDependency}, exec.ID)
 	entry.Prev = now
 }
 
@@ -1477,7 +1810,7 @@ func (c *Cron) completeWorkflowExecution(exec *WorkflowExecution) {
 }
 
 // startWorkflowExecution creates a new WorkflowExecution for a root entry.
-func (c *Cron) startWorkflowExecution(entry *Entry, scheduledTime time.Time) {
+func (c *Cron) startWorkflowExecution(entry *Entry, scheduledTime time.Time, trigger TriggerKind) {
 	execID := generateExecutionID()
 	participants := c.collectWorkflowParticipants(entry.ID)
 
@@ -1492,7 +1825,7 @@ func (c *Cron) startWorkflowExecution(entry *Entry, scheduledTime time.Time) {
 	}
 
 	c.activeExecutions[execID] = exec
-	c.startJobWithExecution(entry.entryCtx, entry.running, entry.ID, entry.Job, entry.WrappedJob, scheduledTime, execID)
+	c.startJobWithExecution(entry.entryCtx, entry.running, entry.ID, entry.Job, entry.WrappedJob, RunInfo{ScheduledTime: scheduledTime, Trigger: trigger}, execID)
 }
 
 // collectWorkflowParticipants returns all entry IDs reachable from rootID via parentToChildren (BFS).
@@ -1581,7 +1914,7 @@ func (c *Cron) setPaused(req *pauseRequest) error {
 // Returns ErrEntryNotFound if the id does not correspond to an existing entry.
 // Returns a parse error if spec is invalid for the configured parser.
 func (c *Cron) UpdateJob(id EntryID, spec string) error {
-	schedule, err := c.parser.Parse(spec)
+	schedule, err := c.parseForEntry(id, spec)
 	if err != nil {
 		return err
 	}
@@ -1632,7 +1965,7 @@ func (c *Cron) UpdateScheduleByName(name string, schedule Schedule) error {
 // entry. Returns a parse error if the spec is invalid for the configured
 // parser.
 func (c *Cron) UpdateJobByName(name, spec string) error {
-	schedule, err := c.parser.Parse(spec)
+	schedule, err := c.parseNamed(spec, name)
 	if err != nil {
 		return err
 	}
@@ -1693,7 +2026,7 @@ func (c *Cron) UpdateEntryByName(name string, schedule Schedule, job Job) error 
 // Returns ErrEntryNotFound if the id does not correspond to an existing entry.
 // Returns ErrNilJob if job is nil.
 func (c *Cron) UpdateEntryJob(id EntryID, spec string, job Job) error {
-	schedule, err := c.parser.Parse(spec)
+	schedule, err := c.parseForEntry(id, spec)
 	if err != nil {
 		return err
 	}
@@ -1708,7 +2041,7 @@ func (c *Cron) UpdateEntryJob(id EntryID, spec string, job Job) error {
 // Returns ErrEntryNotFound if the name does not correspond to an existing entry.
 // Returns ErrNilJob if job is nil.
 func (c *Cron) UpdateEntryJobByName(name, spec string, job Job) error {
-	schedule, err := c.parser.Parse(spec)
+	schedule, err := c.parseNamed(spec, name)
 	if err != nil {
 		return err
 	}
@@ -1777,8 +2110,8 @@ func (c *Cron) setPausedState(id EntryID, pause bool) error {
 
 // triggerEntry immediately executes the entry with the given ID.
 // Must be called only from the run loop.
-func (c *Cron) triggerEntry(id EntryID) error {
-	entry, found := c.entryIndex[id]
+func (c *Cron) triggerEntry(req triggerRequest) error {
+	entry, found := c.entryIndex[req.id]
 	if !found {
 		return ErrEntryNotFound
 	}
@@ -1787,12 +2120,16 @@ func (c *Cron) triggerEntry(id EntryID) error {
 	}
 
 	now := c.now()
+	info := RunInfo{ScheduledTime: now, Trigger: TriggerManual}
+	if req.info != nil {
+		info = *req.info
+	}
 
 	// If this entry has dependents, start a workflow execution.
 	if len(c.parentToChildren[entry.ID]) > 0 {
-		c.startWorkflowExecution(entry, now)
+		c.startWorkflowExecution(entry, info.ScheduledTime, info.Trigger)
 	} else {
-		c.startJob(entry.entryCtx, entry.running, entry.ID, entry.Job, entry.WrappedJob, now)
+		c.startJob(entry.entryCtx, entry.running, entry.ID, entry.Job, entry.WrappedJob, info)
 	}
 	entry.Prev = now
 	c.postDispatchTriggered(entry, now)
@@ -1814,12 +2151,42 @@ func (c *Cron) triggerEntry(id EntryID) error {
 //	c.Start()
 //	c.TriggerEntry(id) // Run on demand
 func (c *Cron) TriggerEntry(id EntryID) error {
+	return c.sendTrigger(triggerRequest{id: id})
+}
+
+// TriggerEntryWithInfo immediately executes the entry with the given ID, like
+// TriggerEntry, but the invocation carries the given RunInfo instead of
+// TriggerManual and the current time: RunInfoFromContext and the OnJobStart
+// hook report info.ScheduledTime and info.Trigger.
+//
+// It lets a caller that keeps its own schedule state start a run for a time
+// it decided on, such as a catch-up for a fire missed while the process was
+// down, and recognize that run when it arrives. A zero ScheduledTime means the
+// current time.
+//
+// Returns ErrInvalidRunInfo if info.Trigger is not a valid TriggerKind, and
+// otherwise the errors of TriggerEntry.
+//
+//	missed := time.Date(2026, 10, 25, 2, 0, 0, 0, time.UTC)
+//	err := c.TriggerEntryWithInfo(id, cron.RunInfo{ScheduledTime: missed, Trigger: cron.TriggerCatchUp})
+func (c *Cron) TriggerEntryWithInfo(id EntryID, info RunInfo) error {
+	if !info.Trigger.Valid() {
+		return fmt.Errorf("%w: trigger kind %v", ErrInvalidRunInfo, info.Trigger)
+	}
+	if info.ScheduledTime.IsZero() {
+		info.ScheduledTime = c.now()
+	}
+	return c.sendTrigger(triggerRequest{id: id, info: &info})
+}
+
+// sendTrigger hands a trigger request to the run loop.
+func (c *Cron) sendTrigger(tr triggerRequest) error {
 	c.runningMu.Lock()
 	defer c.runningMu.Unlock()
 	if !c.running {
 		return ErrNotRunning
 	}
-	req := makeReq[EntryID, error](id)
+	req := makeReq[triggerRequest, error](tr)
 	c.trigger <- req
 	return <-req.reply
 }
@@ -1844,13 +2211,31 @@ func (c *Cron) TriggerEntryByName(name string) error {
 	return c.TriggerEntry(e.ID)
 }
 
+// TriggerEntryWithInfoByName is the named variant of TriggerEntryWithInfo.
+// Returns ErrEntryNotFound if no entry with the given name exists.
+func (c *Cron) TriggerEntryWithInfoByName(name string, info RunInfo) error {
+	e := c.EntryByName(name)
+	if !e.Valid() {
+		return ErrEntryNotFound
+	}
+	return c.TriggerEntryWithInfo(e.ID, info)
+}
+
 // extractName applies JobOptions to a temporary Entry and returns the Name.
 func extractName(opts []JobOption) string {
 	var e Entry
 	for _, opt := range opts {
-		opt(&e)
+		probeOption(opt, &e)
 	}
 	return e.Name
+}
+
+// probeOption applies opt to the temporary Entry of extractName. That Entry has
+// no Schedule yet, so an option that reads one panics here. It ignores the panic,
+// and a nil option's too: the option runs again on the real Entry.
+func probeOption(opt JobOption, e *Entry) {
+	defer func() { _ = recover() }()
+	opt(e)
 }
 
 // UpsertJob creates or updates a named job entry. If an entry with the given
@@ -1878,7 +2263,7 @@ func (c *Cron) UpsertJob(spec string, cmd Job, opts ...JobOption) (EntryID, erro
 		return 0, ErrNameRequired
 	}
 
-	schedule, err := c.parser.Parse(spec)
+	schedule, err := c.parseNamed(spec, name)
 	if err != nil {
 		return 0, err
 	}
@@ -1939,7 +2324,7 @@ func (c *Cron) DrainAndUpsertJob(spec string, cmd Job, opts ...JobOption) (Entry
 		return 0, ErrNameRequired
 	}
 
-	schedule, err := c.parser.Parse(spec)
+	schedule, err := c.parseNamed(spec, name)
 	if err != nil {
 		return 0, err
 	}
@@ -2096,6 +2481,7 @@ func (c *Cron) entrySnapshot() []Entry {
 // sortEntriesByTime sorts entries in place by their Next scheduled execution time.
 // Entries with zero time (not scheduled or schedule exhausted) are moved to the
 // end of the slice to keep active entries at the front for efficient iteration.
+// Entries scheduled for the same time are sorted by their Priority.
 func sortEntriesByTime(entries []Entry) {
 	sort.Slice(entries, func(i, j int) bool {
 		// Zero times sort to the end (highest priority = earliest time)
@@ -2104,6 +2490,10 @@ func sortEntriesByTime(entries []Entry) {
 		}
 		if entries[j].Next.IsZero() {
 			return true
+		}
+		if entries[i].Next.Equal(entries[j].Next) {
+			// Higher priority entries sort first
+			return entries[i].Priority > entries[j].Priority
 		}
 		return entries[i].Next.Before(entries[j].Next)
 	})
@@ -2119,11 +2509,11 @@ func (c *Cron) tryIncrementEntryCount() bool {
 		return true // unlimited
 	}
 	for {
-		current := atomic.LoadInt64(&c.entryCount)
+		current := c.entryCount.Load()
 		if int(current) >= c.maxEntries {
 			return false
 		}
-		if atomic.CompareAndSwapInt64(&c.entryCount, current, current+1) {
+		if c.entryCount.CompareAndSwap(current, current+1) {
 			return true
 		}
 		// CAS failed, another goroutine modified count - retry
@@ -2142,10 +2532,10 @@ func (c *Cron) tryIncrementEntryCount() bool {
 //
 // This avoids a deadlock where ScheduleJob holds runningMu while sending to c.add,
 // and a concurrent run-once job completion tries to acquire runningMu here.
-func (c *Cron) removeEntry(id EntryID) {
+func (c *Cron) removeEntry(id EntryID) *jobTracker {
 	entry, ok := c.entryIndex[id]
 	if !ok {
-		return
+		return nil
 	}
 
 	// Cancel the per-entry context to signal running jobs for this entry.
@@ -2162,41 +2552,58 @@ func (c *Cron) removeEntry(id EntryID) {
 	if entry.Name != "" {
 		delete(c.nameIndex, entry.Name)
 	}
-	atomic.AddInt64(&c.entryCount, -1)
+	c.entryCount.Add(-1)
 
-	// Clean up workflow dependency edges for removed entry.
-	if deps, ok := c.entryDeps[id]; ok {
-		for _, dep := range deps {
-			children := c.parentToChildren[dep.ParentID]
-			for i, cid := range children {
-				if cid == id {
-					c.parentToChildren[dep.ParentID] = slices.Delete(children, i, i+1)
-					break
-				}
-			}
-			if len(c.parentToChildren[dep.ParentID]) == 0 {
-				delete(c.parentToChildren, dep.ParentID)
-			}
-		}
-		delete(c.entryDeps, id)
-	}
-	if children, ok := c.parentToChildren[id]; ok {
-		for _, childID := range children {
-			// Remove ALL edges referencing this parent (may have multiple conditions).
-			c.entryDeps[childID] = slices.DeleteFunc(c.entryDeps[childID], func(dep Dependency) bool {
-				return dep.ParentID == id
-			})
-			if len(c.entryDeps[childID]) == 0 {
-				delete(c.entryDeps, childID)
-			}
-		}
-		delete(c.parentToChildren, id)
-	}
+	c.removeEntryDependencies(id)
 
 	// Track deletions and compact maps when threshold is met.
 	// Go maps don't release memory on delete, so we rebuild periodically.
 	c.indexDeletions++
 	c.maybeCompactIndexes()
+	return entry.running
+}
+
+// removeEntryDependencies drops every workflow dependency edge in which id is
+// the child or a parent. Must be called only where removeEntry may be called.
+func (c *Cron) removeEntryDependencies(id EntryID) {
+	c.removeEdgesAsChild(id)
+	c.removeEdgesAsParent(id)
+}
+
+// removeEdgesAsChild drops the edges from id's parents to id.
+func (c *Cron) removeEdgesAsChild(id EntryID) {
+	deps, ok := c.entryDeps[id]
+	if !ok {
+		return
+	}
+	for _, dep := range deps {
+		children := c.parentToChildren[dep.ParentID]
+		if i := slices.Index(children, id); i >= 0 {
+			c.parentToChildren[dep.ParentID] = slices.Delete(children, i, i+1)
+		}
+		if len(c.parentToChildren[dep.ParentID]) == 0 {
+			delete(c.parentToChildren, dep.ParentID)
+		}
+	}
+	delete(c.entryDeps, id)
+}
+
+// removeEdgesAsParent drops the edges from id to its children.
+func (c *Cron) removeEdgesAsParent(id EntryID) {
+	children, ok := c.parentToChildren[id]
+	if !ok {
+		return
+	}
+	for _, childID := range children {
+		// Remove ALL edges referencing this parent (may have multiple conditions).
+		c.entryDeps[childID] = slices.DeleteFunc(c.entryDeps[childID], func(dep Dependency) bool {
+			return dep.ParentID == id
+		})
+		if len(c.entryDeps[childID]) == 0 {
+			delete(c.entryDeps, childID)
+		}
+	}
+	delete(c.parentToChildren, id)
 }
 
 // indexCompactionThreshold is the minimum number of deletions before considering compaction.
@@ -2433,7 +2840,7 @@ func (c *Cron) AddWorkflow(w *Workflow) error {
 
 	// Validate all specs parse with this Cron's parser.
 	for _, s := range w.steps {
-		if _, err := c.parser.Parse(s.spec); err != nil {
+		if _, err := c.parseNamed(s.spec, s.name); err != nil {
 			return err
 		}
 	}

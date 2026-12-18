@@ -19,11 +19,13 @@ package customresourcestate
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/prometheus/common/model"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -38,12 +40,18 @@ import (
 func compile(resource Resource) ([]compiledFamily, error) {
 	var families []compiledFamily
 	// Explicitly add GVK labels to all CR metrics.
-	if resource.CommonLabels == nil {
-		resource.CommonLabels = map[string]string{}
-	}
-	resource.CommonLabels[customResourceState+"_group"] = resource.GroupVersionKind.Group
-	resource.CommonLabels[customResourceState+"_version"] = resource.GroupVersionKind.Version
-	resource.CommonLabels[customResourceState+"_kind"] = resource.GroupVersionKind.Kind
+	//
+	// resource is a copy, but CommonLabels is a map, so it is shared with the
+	// configured resource and with every other copy made from it -- wildcard
+	// resolution produces one per discovered GVK. Writing the GVK labels in
+	// place would have each copy overwrite the last one's values in a map they
+	// all point at. Build a new map instead.
+	commonLabels := make(map[string]string, len(resource.CommonLabels)+3)
+	maps.Copy(commonLabels, resource.CommonLabels)
+	commonLabels[gvkGroupLabel] = resource.GroupVersionKind.Group
+	commonLabels[gvkVersionLabel] = resource.GroupVersionKind.Version
+	commonLabels[gvkKindLabel] = resource.GroupVersionKind.Kind
+	resource.CommonLabels = commonLabels
 	for _, f := range resource.Metrics {
 		family, err := compileFamily(f, resource)
 		if err != nil {
@@ -54,7 +62,7 @@ func compile(resource Resource) ([]compiledFamily, error) {
 	return families, nil
 }
 
-func compileCommon(c MetricMeta) (*compiledCommon, error) {
+func compileCommon(c MetricMeta, commonLabels map[string]string) (*compiledCommon, error) {
 	eachPath, err := compilePath(c.Path)
 	if err != nil {
 		return nil, fmt.Errorf("path: %w", err)
@@ -66,6 +74,7 @@ func compileCommon(c MetricMeta) (*compiledCommon, error) {
 	return &compiledCommon{
 		path:          eachPath,
 		labelFromPath: eachLabelsFromPath,
+		commonLabels:  commonLabels,
 	}, nil
 }
 
@@ -76,7 +85,7 @@ func compileFamily(f Generator, resource Resource) (*compiledFamily, error) {
 		klog.InfoS("Info metric does not have _info suffix", "gvk", resource.GroupVersionKind.String(), "name", f.Name)
 	}
 
-	metric, err := newCompiledMetric(f.Each)
+	metric, err := newCompiledMetric(f.Each, labels.CommonLabels)
 	if err != nil {
 		return nil, fmt.Errorf("compiling metric: %w", err)
 	}
@@ -124,8 +133,11 @@ type compiledEach compiledMetric
 
 type compiledCommon struct {
 	labelFromPath map[string]valuePath
-	t             metric.Type
-	path          valuePath
+	// commonLabels only fill in labels an each value has not set, so keys
+	// copied from the object must not take their names.
+	commonLabels map[string]string
+	t            metric.Type
+	path         valuePath
 }
 
 func (c compiledCommon) Path() valuePath {
@@ -146,20 +158,20 @@ type eachValue struct {
 }
 
 type compiledMetric interface {
-	Values(v interface{}) (result []eachValue, err []error)
+	Values(v any) (result []eachValue, err []error)
 	Path() valuePath
 	LabelFromPath() map[string]valuePath
 	Type() metric.Type
 }
 
 // newCompiledMetric returns a compiledMetric depending on the given metric type.
-func newCompiledMetric(m Metric) (compiledMetric, error) {
+func newCompiledMetric(m Metric, commonLabels map[string]string) (compiledMetric, error) {
 	switch m.Type {
 	case metric.Gauge:
 		if m.Gauge == nil {
 			return nil, errors.New("expected each.gauge to not be nil")
 		}
-		cc, err := compileCommon(m.Gauge.MetricMeta)
+		cc, err := compileCommon(m.Gauge.MetricMeta, commonLabels)
 		if err != nil {
 			// compileCommon returns a nil *compiledCommon alongside its error,
 			// so nothing may be assigned through cc before this check.
@@ -180,7 +192,7 @@ func newCompiledMetric(m Metric) (compiledMetric, error) {
 		if m.Info == nil {
 			return nil, errors.New("expected each.info to not be nil")
 		}
-		cc, err := compileCommon(m.Info.MetricMeta)
+		cc, err := compileCommon(m.Info.MetricMeta, commonLabels)
 		if err != nil {
 			// compileCommon returns a nil *compiledCommon alongside its error,
 			// so nothing may be assigned through cc before this check.
@@ -195,7 +207,7 @@ func newCompiledMetric(m Metric) (compiledMetric, error) {
 		if m.StateSet == nil {
 			return nil, errors.New("expected each.stateSet to not be nil")
 		}
-		cc, err := compileCommon(m.StateSet.MetricMeta)
+		cc, err := compileCommon(m.StateSet.MetricMeta, commonLabels)
 		if err != nil {
 			// compileCommon returns a nil *compiledCommon alongside its error,
 			// so nothing may be assigned through cc before this check.
@@ -224,13 +236,13 @@ type compiledGauge struct {
 	NilIsZero    bool
 }
 
-func (c *compiledGauge) Values(v interface{}) (result []eachValue, errs []error) {
+func (c *compiledGauge) Values(v any) (result []eachValue, errs []error) {
 	onError := func(err error) {
 		errs = append(errs, fmt.Errorf("%s: %w", c.Path(), err))
 	}
 
 	switch iter := v.(type) {
-	case map[string]interface{}:
+	case map[string]any:
 		for key, it := range iter {
 			// TODO: Handle multi-length valueFrom paths (https://github.com/kubernetes/kube-state-metrics/pull/1958#discussion_r1099243161).
 			// Try to deduce `valueFrom`'s value from the current element.
@@ -246,7 +258,8 @@ func (c *compiledGauge) Values(v interface{}) (result []eachValue, errs []error)
 				// "[...]" and not "[]".
 				len(sValueFrom) > 2 {
 				extractedValueFrom := sValueFrom[1 : len(sValueFrom)-1]
-				if key == extractedValueFrom {
+				// A nil entry is handled by the fallback below like any other unresolved value.
+				if key == extractedValueFrom && it != nil {
 					gotFloat, err := toFloat64(it, c.NilIsZero)
 					if err != nil {
 						onError(fmt.Errorf("[%s]: %w", key, err))
@@ -278,12 +291,12 @@ func (c *compiledGauge) Values(v interface{}) (result []eachValue, errs []error)
 			if key != "" && c.labelFromKey != "" {
 				ev.Labels[c.labelFromKey] = key
 			}
-			addPathLabels(it, c.LabelFromPath(), ev.Labels)
+			addPathLabels(it, c.LabelFromPath(), c.commonLabels, ev.Labels)
 			// Evaluate path from parent's context as well (search w.r.t. the root element, not just specific fields).
-			addPathLabels(v, c.LabelFromPath(), ev.Labels)
+			addPathLabels(v, c.LabelFromPath(), c.commonLabels, ev.Labels)
 			result = append(result, *ev)
 		}
-	case []interface{}:
+	case []any:
 		for i, it := range iter {
 			value, err := c.value(it)
 			if err != nil {
@@ -293,7 +306,7 @@ func (c *compiledGauge) Values(v interface{}) (result []eachValue, errs []error)
 			if value == nil {
 				continue
 			}
-			addPathLabels(it, c.LabelFromPath(), value.Labels)
+			addPathLabels(it, c.LabelFromPath(), c.commonLabels, value.Labels)
 			result = append(result, *value)
 		}
 	default:
@@ -305,7 +318,7 @@ func (c *compiledGauge) Values(v interface{}) (result []eachValue, errs []error)
 		if value == nil {
 			break
 		}
-		addPathLabels(v, c.LabelFromPath(), value.Labels)
+		addPathLabels(v, c.LabelFromPath(), c.commonLabels, value.Labels)
 		result = append(result, *value)
 	}
 	return
@@ -316,13 +329,13 @@ type compiledInfo struct {
 	labelFromKey string
 }
 
-func (c *compiledInfo) Values(v interface{}) (result []eachValue, errs []error) {
+func (c *compiledInfo) Values(v any) (result []eachValue, errs []error) {
 	onError := func(err ...error) {
 		errs = append(errs, fmt.Errorf("%s: %w", c.Path(), errors.Join(err...)))
 	}
 
 	switch iter := v.(type) {
-	case []interface{}:
+	case []any:
 		for _, obj := range iter {
 			ev, err := c.values(obj)
 			if len(err) > 0 {
@@ -331,7 +344,7 @@ func (c *compiledInfo) Values(v interface{}) (result []eachValue, errs []error) 
 			}
 			result = append(result, ev...)
 		}
-	case map[string]interface{}:
+	case map[string]any:
 		value, err := c.values(v)
 		if err != nil {
 			onError(err...)
@@ -352,7 +365,7 @@ func (c *compiledInfo) Values(v interface{}) (result []eachValue, errs []error) 
 				labels[c.labelFromKey] = key
 			}
 
-			addPathLabels(it, c.LabelFromPath(), labels)
+			addPathLabels(it, c.LabelFromPath(), c.commonLabels, labels)
 
 			if len(labels) > 0 {
 				result = append(result, eachValue{
@@ -370,12 +383,12 @@ func (c *compiledInfo) Values(v interface{}) (result []eachValue, errs []error) 
 	return
 }
 
-func (c *compiledInfo) values(v interface{}) (result []eachValue, err []error) {
+func (c *compiledInfo) values(v any) (result []eachValue, err []error) {
 	if v == nil {
 		return
 	}
 	value := eachValue{Value: 1, Labels: map[string]string{}}
-	addPathLabels(v, c.labelFromPath, value.Labels)
+	addPathLabels(v, c.labelFromPath, c.commonLabels, value.Labels)
 	if len(value.Labels) != 0 {
 		result = append(result, value)
 	}
@@ -389,8 +402,8 @@ type compiledStateSet struct {
 	List      []string
 }
 
-func (c *compiledStateSet) Values(v interface{}) (result []eachValue, errs []error) {
-	if vs, isArray := v.([]interface{}); isArray {
+func (c *compiledStateSet) Values(v any) (result []eachValue, errs []error) {
+	if vs, isArray := v.([]any); isArray {
 		for _, obj := range vs {
 			ev, err := c.values(obj)
 			if len(err) > 0 {
@@ -414,17 +427,17 @@ func (c *compiledStateSet) fullValuePath() valuePath {
 	return append(append(valuePath{}, c.path...), c.ValueFrom...)
 }
 
-func (c *compiledStateSet) values(v interface{}) (result []eachValue, errs []error) {
-	comparable := c.ValueFrom.Get(v)
-	if comparable == nil {
+func (c *compiledStateSet) values(v any) (result []eachValue, errs []error) {
+	raw := c.ValueFrom.Get(v)
+	if raw == nil {
 		// The path does not resolve to a value, which is expected for status fields
 		// that do not exist yet at resource creation time. Report no metrics instead
 		// of an error, consistent with how the other metric types handle nil values.
 		return nil, nil
 	}
-	value, ok := comparable.(string)
+	value, ok := raw.(string)
 	if !ok {
-		return nil, []error{fmt.Errorf("%s: expected value for path to be string, got %T", c.fullValuePath(), comparable)}
+		return nil, []error{fmt.Errorf("%s: expected value for path to be string, got %T", c.fullValuePath(), raw)}
 	}
 
 	for _, entry := range c.List {
@@ -433,7 +446,7 @@ func (c *compiledStateSet) values(v interface{}) (result []eachValue, errs []err
 			ev.Value = 1
 		}
 		ev.Labels[c.LabelName] = entry
-		addPathLabels(v, c.labelFromPath, ev.Labels)
+		addPathLabels(v, c.labelFromPath, c.commonLabels, ev.Labels)
 		result = append(result, ev)
 	}
 	return
@@ -462,22 +475,11 @@ func compareLabels(a, b map[string]string) int {
 	return len(aKeys) - len(bKeys)
 }
 
-func (c compiledGauge) value(it interface{}) (*eachValue, error) {
-	labels := make(map[string]string)
+func (c compiledGauge) value(it any) (*eachValue, error) {
 	got := c.ValueFrom.Get(it)
-	// If `valueFrom` was not resolved, respect `NilIsZero` and return.
-	if got == nil {
-		if c.NilIsZero {
-			return &eachValue{
-				Labels: labels,
-				Value:  0,
-			}, nil
-		}
-		// no it means no iterables were passed down, meaning that the path resolution never happened
-		if it == nil {
-			return nil, fmt.Errorf("got nil while resolving path")
-		}
-		// Don't error if there was not a type-casting issue (`toFloat64`).
+	// An unresolved `path` or `valueFrom` (e.g. a status field that is not
+	// populated yet) produces no metric and no error, unless `NilIsZero` is set.
+	if got == nil && !c.NilIsZero {
 		return nil, nil
 	}
 	value, err := toFloat64(got, c.NilIsZero)
@@ -485,7 +487,7 @@ func (c compiledGauge) value(it interface{}) (*eachValue, error) {
 		return nil, fmt.Errorf("%s: %w", c.ValueFrom, err)
 	}
 	return &eachValue{
-		Labels: labels,
+		Labels: make(map[string]string),
 		Value:  value,
 	}, nil
 }
@@ -524,16 +526,14 @@ type compiledFamily struct {
 	ErrorLogV     klog.Level
 }
 
-func (f compiledFamily) BaseLabels(obj map[string]interface{}) map[string]string {
+func (f compiledFamily) BaseLabels(obj map[string]any) map[string]string {
 	result := make(map[string]string)
-	for k, v := range f.Labels {
-		result[k] = v
-	}
-	addPathLabels(obj, f.LabelFromPath, result)
+	maps.Copy(result, f.Labels)
+	addPathLabels(obj, f.LabelFromPath, f.Labels, result)
 	return result
 }
 
-func addPathLabels(obj interface{}, labels map[string]valuePath, result map[string]string) {
+func addPathLabels(obj any, labels map[string]valuePath, protected, result map[string]string) {
 	// *prefixed is a special case, it means copy an object
 	// always do that first so other labels can override
 	var stars []string
@@ -543,15 +543,28 @@ func addPathLabels(obj interface{}, labels map[string]valuePath, result map[stri
 		}
 	}
 	slices.Sort(stars)
-	for _, star := range stars {
-		m := labels[star].Get(obj)
-		if kv, ok := m.(map[string]interface{}); ok {
-			for k, v := range kv {
-				if strings.HasSuffix(star, "*") {
-					k = star[:len(star)-1] + k
-				}
-				result[store.SanitizeLabelName(k)] = fmt.Sprintf("%v", v)
+	// The copied keys come from the object, so whoever can edit it controls
+	// them. They never override a label that is already set or protected, and
+	// otherwise later stars and keys win. Walking both in reverse and keeping
+	// the first write does that, and makes keys that sanitize to the same name
+	// resolve the same way every scrape.
+	for _, star := range slices.Backward(stars) {
+		kv, ok := labels[star].Get(obj).(map[string]any)
+		if !ok {
+			continue
+		}
+		var prefix string
+		if strings.HasSuffix(star, "*") {
+			prefix = star[:len(star)-1]
+		}
+		for _, k := range slices.Backward(slices.Sorted(maps.Keys(kv))) {
+			name := store.SanitizeLabelName(prefix + k)
+			_, set := result[name]
+			_, isProtected := protected[name]
+			if set || isProtected || !isCopiableLabelName(name) {
+				continue
 			}
+			result[name] = fmt.Sprintf("%v", kv[k])
 		}
 	}
 	for k, v := range labels {
@@ -567,14 +580,20 @@ func addPathLabels(obj interface{}, labels map[string]valuePath, result map[stri
 	}
 }
 
+// isCopiableLabelName reports whether a label name copied from an object may be
+// emitted. Invalid and reserved names make the whole scrape fail to parse.
+func isCopiableLabelName(name string) bool {
+	return model.LegacyValidation.IsValidLabelName(name) && !strings.HasPrefix(name, model.ReservedLabelPrefix)
+}
+
 type pathOp struct {
-	op   func(interface{}) interface{}
+	op   func(any) any
 	part string
 }
 
 type valuePath []pathOp
 
-func (p valuePath) Get(obj interface{}) interface{} {
+func (p valuePath) Get(obj any) any {
 	for _, op := range p {
 		if obj == nil {
 			return nil
@@ -611,10 +630,10 @@ func compilePath(path []string) (out valuePath, _ error) {
 			boolVal, notBool := strconv.ParseBool(val)
 			out = append(out, pathOp{
 				part: part,
-				op: func(m interface{}) interface{} {
-					if s, ok := m.([]interface{}); ok {
+				op: func(m any) any {
+					if s, ok := m.([]any); ok {
 						for _, v := range s {
-							if m, ok := v.(map[string]interface{}); ok {
+							if m, ok := v.(map[string]any); ok {
 								candidate, set := m[key]
 								if !set {
 									continue
@@ -645,8 +664,8 @@ func compilePath(path []string) (out valuePath, _ error) {
 		} else {
 			out = append(out, pathOp{
 				part: part,
-				op: func(m interface{}) interface{} {
-					if mp, ok := m.(map[string]interface{}); ok {
+				op: func(m any) any {
+					if mp, ok := m.(map[string]any); ok {
 						kv := strings.Split(part, "=")
 						if len(kv) == 2 /* k=v */ {
 							key := kv[0]
@@ -658,7 +677,7 @@ func compilePath(path []string) (out valuePath, _ error) {
 							}
 						}
 						return mp[part]
-					} else if s, ok := m.([]interface{}); ok {
+					} else if s, ok := m.([]any); ok {
 						i, err := strconv.Atoi(part)
 						if err != nil {
 							// This means we are here: [ <string>, <int>, ... ] (eg., [ "foo", "0", ... ], i.e., <path>.foo[0]...
@@ -694,7 +713,7 @@ func famGen(f compiledFamily) generator.FamilyGenerator {
 		Name: f.Name,
 		Type: f.Each.Type(),
 		Help: f.Help,
-		GenerateFunc: func(obj interface{}) *metric.Family {
+		GenerateFunc: func(obj any) *metric.Family {
 			if d, ok := obj.(cache.DeletedFinalStateUnknown); ok {
 				obj = d.Obj
 			}
@@ -730,7 +749,7 @@ func generate(u *unstructured.Unstructured, f compiledFamily, errLog klog.Verbos
 	}
 }
 
-func scrapeValuesFor(e compiledEach, obj map[string]interface{}) ([]eachValue, []error) {
+func scrapeValuesFor(e compiledEach, obj map[string]any) ([]eachValue, []error) {
 	v := e.Path().Get(obj)
 	result, errs := e.Values(v)
 
@@ -742,7 +761,7 @@ func scrapeValuesFor(e compiledEach, obj map[string]interface{}) ([]eachValue, [
 }
 
 // toFloat64 converts the value to a float64 which is the value type for any metric.
-func toFloat64(value interface{}, nilIsZero bool) (float64, error) {
+func toFloat64(value any, nilIsZero bool) (float64, error) {
 	var v float64
 	// same as bool==false but for bool pointers
 	if value == nil {

@@ -33,7 +33,7 @@ A production-grade cron job scheduler for Go — drop-in replacement for [robfig
 | Context support | None | Per-entry context, `FuncJobWithContext` |
 | Resilience | None | Retry, circuit breaker, timeout, rate limiting |
 | Observability | None | Hooks for metrics (Prometheus, etc.) |
-| Go version | Stuck on 1.13 | Go 1.25+ with modern toolchain |
+| Go version | Stuck on 1.13 | Go 1.26+ with modern toolchain |
 
 ## Installation
 
@@ -46,7 +46,7 @@ import cron "github.com/netresearch/go-cron"
 ```
 
 > [!NOTE]
-> Requires Go 1.25 or later.
+> Requires Go 1.26 or later.
 
 ## Migrating from robfig/cron
 
@@ -129,7 +129,9 @@ Note: Sunday can be represented by both 0 and 7.
 | `@weekly` | Once a week, midnight Sunday | `0 0 * * 0` |
 | `@daily` | Once a day, midnight | `0 0 * * *` |
 | `@hourly` | Once an hour, beginning of hour | `0 * * * *` |
-| `@every <duration>` | Every interval | e.g., `@every 1h30m` |
+| `@every <duration>` | Every interval, counted from start | e.g., `@every 1h30m` |
+| `@every_aligned <duration>` | Every interval on the grid since 1970-01-01 00:00 UTC, unaffected by restarts | e.g., `@every_aligned 1h` |
+| `@every_start <duration>` | Every interval from start, also with the `AlignEvery` parse option | e.g., `@every_start 1h` |
 | `@triggered` | Never auto-runs; manual only | aliases: `@manual`, `@none` |
 
 ### Wraparound Ranges
@@ -148,7 +150,8 @@ c.AddFunc("0 0 1 NOV-FEB *", winterJob)
 ```
 
 Supported fields: seconds, minutes, hours, day-of-month, day-of-week, month.
-Non-existent days (e.g., Feb 31) are simply skipped.
+Non-existent days (e.g., Feb 31) are simply skipped. Add the `StrictDays` parse
+option to reject a spec whose day of month never occurs, such as `0 0 30 2 *`.
 
 ### Seconds Field (Optional)
 
@@ -214,7 +217,7 @@ This library implements ISC cron-compatible DST behavior:
 | Transition | Behavior |
 |------------|----------|
 | **Spring Forward** (hour skipped) | Jobs in skipped hour run immediately after transition |
-| **Fall Back** (hour repeats) | Jobs run once, during first occurrence |
+| **Fall Back** (hour repeats) | Fixed times run once (in the second occurrence only if the entry did not run them in the first); hourly or more frequent jobs keep their rhythm where a full hour repeats ([limits](docs/DST_HANDLING.md)) |
 | **Midnight DST** (midnight doesn't exist) | Automatically normalized to valid time |
 
 > [!TIP]
@@ -271,6 +274,37 @@ the prior paused state in one call:
 
 ```go
 c.DrainAndUpsertJob(newSpec, newJob, cron.WithName("my-job"))
+```
+
+To remove an entry and wait for its running invocation, use `RemoveAndWait` or
+`RemoveByNameAndWait`. The removal cancels the entry's context; the wait ends
+when the invocation returns or the context you pass is done:
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+defer cancel()
+err := c.RemoveByNameAndWait(ctx, "my-job")
+```
+
+`RemoveByName` followed by `WaitForJobByName` does not wait: the removal deletes
+the name, so the lookup finds nothing.
+
+A job that implements `JobWithContext` can read what started it and the time it
+was scheduled for:
+
+```go
+info, ok := cron.RunInfoFromContext(ctx)
+// info.Trigger: TriggerScheduled, TriggerManual, TriggerCatchUp, TriggerDependency
+//               or TriggerImmediate (the first run of WithRunImmediately)
+// info.ScheduledTime: for a scheduled fire or a catch-up the schedule's time,
+//                     not the start time; otherwise the time the run started
+```
+
+`TriggerEntryWithInfo` starts an entry with a `RunInfo` you choose, for example a
+catch-up you decided on yourself:
+
+```go
+c.TriggerEntryWithInfoByName("nightly", cron.RunInfo{ScheduledTime: missed, Trigger: cron.TriggerCatchUp})
 ```
 
 ## Pause/Resume

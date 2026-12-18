@@ -12,6 +12,279 @@ Originally based on [robfig/cron](https://github.com/robfig/cron).
 ### Planned for v2
 - Context-aware Job interface with graceful shutdown support
 
+## [0.19.0] - 2026-11-02
+
+Fix release with one feature. Most changes correct `Next` and `Prev` around DST
+transitions and unusual time zones, and the hash (`H`) syntax. The minimum Go
+version stays at 1.26. Three changes can alter results of existing code:
+
+- A named job on a `Cron` with the built-in `Parser` uses its name as the `H`
+  hash key. A job that has a name and a parser key gets new `H` values
+  ([PR#471]).
+- `H/1`, `H` in the day-of-week field and an `H` step larger than its range
+  select other values than before ([PR#459]).
+- A year field that selects more than 100,000 years is a parse error
+  ([PR#473]).
+
+### Added
+- On a `Cron` with the built-in `Parser`, a named job uses its name as the hash
+  key for `H`. The parser still needs the `Hash` option, which `FullParser()`
+  includes and the default parser of `New()` does not. With
+  `New(WithParser(FullParser()))`, `AddFunc("H * * * *", f,
+  WithName("job-a"))` works without a parser key, and named jobs with the same spec are spread over the field, as in
+  Jenkins. An unnamed job keeps the parser's `WithHashKey`. A job with both a
+  name and a parser key gets new `H` values, and renaming a job moves it.
+  A custom `ScheduleParser` is unchanged and needs its own key. ADR-028
+  records the decision ([PR#471])
+- `DowStepToSaturday` parse option: a day-of-week `N/step` (such as `1/2`) runs
+  up to Saturday (6), as in robfig/cron, instead of up to Sunday as 7. It
+  accepts the same specs as the default parser. Contributed by [@mrueg]
+  ([PR#443])
+
+### Changed
+- A year field selects at most 100,000 years, counted over all items of a list.
+  A spec above the limit returns an error at once; before, `1-20000000` took
+  3.6 s and 2 GiB to parse. All years up to 99999 fit, and a step counts, so
+  `1-2147483647/100000` still parses. Reported by [@norman-abramovitz]
+  ([PR#473])
+
+### Fixed
+- `RobfigCompat` now includes `DowStepToSaturday`, so `0 0 * * 1/2` runs on
+  Monday, Wednesday and Friday as in robfig/cron v3, and no longer also on
+  Sunday as in v0.18.0. Contributed by [@mrueg] ([PR#443])
+- On a DST fall-back day, a spec that runs hourly or more often keeps its
+  rhythm through both copies of the repeated hour, and a spec at fixed times
+  runs each of them once. Before, `0,30 1 * * *` in America/New_York ran 01:00
+  and 01:30 in both EDT and EST. ADR-027 supersedes the fall-back part of
+  ADR-016. Reported by [@norman-abramovitz] ([PR#448])
+- A job in a DST spring-forward gap runs once on the transition day for gaps of
+  any length and at any hour, and `Next` reports that run from any start time
+  before it. `15 2 * * *` in Australia/Lord_Howe and `30 0 * * *` in
+  America/Santiago had no run on their transition days. Reported by
+  [@norman-abramovitz] ([PR#449])
+- `WithMissedPolicy` computes catch-up times in the cron location, also when the
+  `WithPrev` value carries another location. A last run time restored in UTC no
+  longer shifts the catch-ups or repeats a day that already ran ([PR#452])
+- `Prev` returns at a month that starts in a repeated fall-back period. Before,
+  it looped forever there, for example at `Asia/Gaza` 2004-10-01 ([PR#453])
+- `Next` and `Prev` return the right times in a zone whose UTC offset is not a
+  whole number of minutes, such as a `time.FixedZone` with seconds or local
+  mean time before 1972 ([PR#454])
+- `H/1` selects every value like `*/1`. `H` in the day-of-week field chooses
+  each of the seven days equally often; before, Sunday was chosen twice as
+  often. An `H` step at or above the size of its range selects one value;
+  before, a step larger than the range could leave the field empty, and `Next`
+  returned the zero time. A plain day-of-week wraparound with a step,
+  such as `5-1/2`, no longer counts Sunday twice ([PR#459])
+- `Next` starts each new year, month and day at its first instant. Before, it
+  skipped matching times where a date starts at a skipped or repeated midnight:
+  `TZ=America/Asuncion 0 0 25 11 *` skipped November 2023 ([PR#461])
+- `L`, `L-n`, `#L`, `LW` and `nW` match the right day in zones that skip the
+  midnight of a month's last day, because month length and weekday come from
+  the calendar. Before, `L` in Atlantic/Azores ran on 2024-03-30 instead of
+  2024-03-31 ([PR#465])
+- With `WithCache()`, the parse cache key holds the spec and every parser
+  setting that changes the result, including the hash key. Before,
+  `ParseWithHashKey` returned the schedule cached for another key, and derived
+  parsers received results parsed under other settings ([PR#466])
+
+### Documentation
+- `doc.go` and `docs/API_REFERENCE.md` describe the hash (`H`) syntax:
+  `H`, `H/n`, `H(a-b)`, `H(a-b)/n`, where the key comes from, and which fields
+  accept it. New `Example` functions check every value the documentation
+  quotes ([PR#464])
+
+## [0.18.0] - 2026-10-28
+
+Feature release. The additions are new API and opt-in parse options; the
+default parser keeps its behaviour except for the fixes below, and the minimum
+Go version stays at 1.26. `SpecSchedule` gains a field, so code that builds a
+`SpecSchedule` with an unkeyed struct literal needs one more value.
+
+### Added
+- `Union(schedules...)` and `ParseUnion(parser, specs...)` return a
+  `*UnionSchedule` that runs one entry on several cron expressions. A time that
+  two expressions share runs the job once. The DST fall-back guard checks each
+  member in its own zone ([PR#436])
+- `Locker` interface, `NewMemoryLocker(clock)` and the `SkipDuplicateRuns`
+  wrapper. Scheduler instances that share a `Locker` run each scheduled time
+  once: the wrapper reserves `name@<scheduled time in UTC>` before the run and
+  keeps the reservation after it. A locker error skips the run. ADR-025 moves
+  the `Locker` interface into the library; the stores stay in user code
+  ([PR#437])
+- `NewConcurrencyGroups()` with `MaxConcurrent` and `MaxConcurrentSkip` share a
+  concurrency limit by name between jobs that do not share one wrapper value,
+  within one process ([PR#438])
+- `SkipWhileLocked` wrapper: across scheduler instances, a run is skipped while
+  another run holds the same resource name in the shared `Locker`. The key is
+  released when the run ends, also after a panic ([PR#439])
+- `@every_aligned <duration>` runs at every multiple of the duration since
+  1970-01-01 00:00 UTC, so a restart does not delay the job and several
+  instances compute the same times. `@every_start <duration>` counts from the
+  start, as `@every` does by default. The `AlignEvery` parse option makes plain
+  `@every` aligned. New API: `AlignedSchedule`, `EveryAligned`,
+  `EveryAlignedWithMin`. ADR-026 records the decisions ([PR#440])
+- `LenientSteps` parse option accepts steps at or above the range size
+  (`*/60`, `0-5/10`), as robfig/cron and Vixie cron do, and a step on a
+  Sunday-as-7 term (`7/2`). Contributed by [@riki137] ([PR#419])
+- `StrictDays` parse option rejects a day of month that occurs in none of the
+  selected months, such as `0 0 30 2 *`, at parse time instead of returning the
+  zero time from `Next` after a five-year search. Contributed by [@riki137]
+  ([PR#421])
+- `StepWildcard` parse option: with `DowOrDom`, a stepped star (`*/2`) in the
+  day-of-month or day-of-week field still counts as unrestricted, as in Vixie
+  cron and cronie. Without `DowOrDom` it changes nothing. Contributed by
+  [@riki137] ([PR#420])
+- `RobfigCompat` parser option that parses and schedules specs like
+  robfig/cron v3. It combines `DowOrDom` with three new options that can also
+  be used on their own: `LenientSteps` accepts steps >= the range size (e.g.
+  `*/60`), `EveryRoundUp` rounds interval durations below the minimum up
+  instead of rejecting them, and `DSTSkip` skips times in a DST spring-forward
+  gap instead of running in the hour after it, in both `Next` and `Prev`. Defaults
+  are unchanged. `SpecSchedule` gains a `DSTSkip` field, so code that builds a
+  `SpecSchedule` with an unkeyed struct literal needs one more value.
+  Contributed by [@mrueg] ([PR#426])
+
+### Fixed
+- `@every 1h` and other intervals no longer lose a regular run on the DST
+  fall-back day. The fall-back guard skipped a next time that showed the
+  previous run's wall-clock time, which for an interval is a regular run: in
+  America/New_York, `@every 1h` was scheduled 2 times instead of 3 across the
+  fall-back hour of 2026-11-01. Intervals are now exempt; calendar specs keep
+  the guard. A union run is skipped only when every member that fires then is a
+  calendar spec that repeats the time ([PR#440])
+- A wraparound range whose start is above the field maximum or whose end is
+  below the field minimum is a parse error. `0 25-1 * * *` and `0 0 5-0 * *`
+  parsed before ([PR#419])
+- `WithMinEveryInterval` with a fractional minimum no longer truncates an
+  interval below that minimum. With a 1500ms minimum, `@every 1700ms` ran every
+  1s; it now runs every 2s, the next whole second above the minimum ([PR#426])
+
+### Documentation
+- `DISTRIBUTED_LOCKING_GUIDE.md` describes `Locker`, `SkipDuplicateRuns` and
+  `SkipWhileLocked`, and explains why a lock named after the job and released
+  after the run does not deduplicate. The PostgreSQL pattern releases its
+  advisory lock on the connection that took it ([PR#439])
+- `docs/API_REFERENCE.md` lists the new parse options ([PR#426])
+
+## [0.17.0] - 2026-10-25
+
+Feature release. The additions are new API; no existing signature or behaviour
+changes, and the minimum Go version stays at 1.26.
+
+### Added
+- `RunInfoFromContext(ctx)` returns the `RunInfo` of the invocation a job runs
+  for: the time it was scheduled for and what started it. `TriggerKind` names
+  five starts: `TriggerScheduled`, `TriggerManual`, `TriggerCatchUp`,
+  `TriggerDependency` (a workflow child) and `TriggerImmediate` (the first run
+  of an entry added `WithRunImmediately`). For a scheduled fire and a catch-up
+  the time is the schedule's, not the start time ([PR#429])
+- `TriggerEntryWithInfo` and `TriggerEntryWithInfoByName` start an entry with a
+  `RunInfo` the caller chooses, for example a catch-up it decided on itself. An
+  invalid `TriggerKind` returns `ErrInvalidRunInfo` ([PR#429])
+- `RemoveAndWait` and `RemoveByNameAndWait` remove an entry and wait, bounded by
+  a context, until the invocations that were running at the removal have
+  returned. `RemoveByName` followed by `WaitForJobByName` never waited, because
+  the removal deletes the name the wait looks up ([#428], [PR#429])
+
+### Documentation
+- ADR-023 (`RunInfo` in the job context) and ADR-024 (remove and wait); the ADR
+  index lists ADR-022 ([PR#429])
+
+## [0.16.2] - 2026-10-25
+
+Bug-fix release. The public API is unchanged and the minimum Go version stays at
+1.26. Two fixes change runtime behaviour.
+
+### Fixed
+- A panicking `ObservabilityHooks` callback no longer ends the process. Hooks
+  run in their own goroutine, but an unrecovered panic in any goroutine ends the
+  process, so in every release since 0.6.0 a hook that panicked crashed the
+  program, contrary
+  to ADR-003. `New()` now wraps the configured hooks so each one recovers the
+  panic and logs it with the hook name. `ObservabilityHooks` gains no field
+  ([PR#432])
+- On the DST spring-forward day, `Prev()` now reports the run that a job
+  scheduled in the skipped hour makes in the hour after the gap, so `Prev()` and
+  `Next()` agree. For `CRON_TZ=America/New_York 30 2 * * *`,
+  `Prev(2026-03-09 00:00)` returns 2026-03-08 03:30 EDT instead of
+  2026-03-07 02:30 EST ([PR#430])
+- `Next()` no longer drops the spring-forward run when the hour before the gap
+  is scheduled too. `0 1,2 * * *` in America/New_York went from 01:00 EST
+  straight to the next day and now returns 03:00 EDT, as `0 2 * * *` always
+  did. Schedules of this shape gain one run on spring-forward days ([PR#430])
+
+### Documentation
+- ADR-016, `doc.go` and `docs/DST_HANDLING.md` state that a 2:30 job runs at
+  3:30 on the spring-forward day, which is what `Next()` has done since the fork
+  took robfig/cron#541; they had said 3:00 ([PR#430])
+- ADR-002, 003, 006, 009, 012, 016, 017, 018 and 019 are corrected or dated to
+  match the code, and each decision that had no test is now pinned by one
+  ([PR#432])
+
+### Internal
+- Toolchain updated to go1.27.3; the `go` directive stays at 1.26 ([PR#422],
+  [PR#425])
+- CI synced with the organization's Go library template; the secret scan is
+  betterleaks instead of gitleaks ([PR#415], [PR#416], [PR#418])
+- Renovate extends the organization preset and runs `go mod tidy` after Go
+  module updates ([PR#423], [PR#424])
+- `.bestpractices.json` records the evidence for the OpenSSF Best Practices
+  badge ([PR#414], [PR#417])
+
+## [0.16.1] - 2026-09-22
+
+Maintenance release. The public API is unchanged, the minimum Go version stays
+at 1.26, and no scheduling behaviour differs from 0.16.0.
+
+### Changed
+- Toolchain updated to go1.27.1. Only the `toolchain` directive moved; the `go`
+  directive stays at 1.26, so importers are unaffected ([PR#410])
+
+### Internal
+- Library code modernized via `go fix`: `entryCount` in `cron.go` and the circuit
+  breaker's `failures` and `lastFailNano` in `retry.go` are now `atomic.Int64`
+  instead of plain `int64` reached through `atomic.LoadInt64(&x)`. Same memory
+  semantics; the atomic types additionally carry their own 64-bit alignment, so
+  those fields no longer depend on their position in the struct to stay correct
+  on 32-bit platforms. The CAS loop ADR-019 requires is unchanged ([PR#411])
+- Test files modernized via `go fix`, this time including the ones behind
+  `//go:build integration`, which a run without the tag never sees: `for range n`,
+  `wg.Go`, and further `atomic.Int32/Int64` conversions ([PR#411])
+- Benchmarks converted from `for i := 0; i < b.N; i++` to `for b.Loop()`
+  (Go 1.24), which manages the timer itself and keeps the loop body's values
+  alive. One benchmark keeps `b.N`: it stops the timer around its per-iteration
+  setup, and b.Loop requires a running timer at each call ([PR#412])
+
+### Documentation
+- The 0.16.0 entry credits the changes its release cut had missed ([PR#404])
+- ADR-019's example code shows the `atomic.Int64` spelling the tree now uses; the
+  decision it records is unchanged ([PR#411])
+
+### CI
+- Releases are published directly instead of being drafted first ([PR#405])
+- Renovate processes this fork again, and no longer proposes raising the `go`
+  directive — that line is the library floor, and a bump would force every
+  importer up. Only the `toolchain` directive follows the newest patch
+  ([PR#406], [PR#410])
+- The Dependabot configuration is removed; Renovate is the only updater
+  ([PR#409])
+
+## [0.16.0] - 2026-08-26
+
+### Added
+- Optional job priority: decides execution order when multiple jobs fire at the same instant. Contributed by [@manu52697] ([PR#399])
+
+### Changed
+- **BREAKING**: minimum supported Go version raised from 1.25 to 1.26 (Go release policy: two most recent releases, now 1.26 + 1.27); toolchain updated to go1.27.0 ([PR#402])
+
+### Documentation
+- How to verify a release (checksums, Cosign signatures, SLSA provenance) is now documented. Contributed by [@manu52697] ([PR#393])
+- Every surface that declared the old floor now says Go 1.26+ (package godoc, README, FAQ, MIGRATION checklist, PROJECT_INDEX, AGENTS); the stale pre-go-check required-checks list in BRANCH_PROTECTION.md was rewritten to match the live ruleset ([PR#402])
+
+### Internal
+- Test files modernized via `go fix` (`for range n`, `wg.Go`, `any`, `atomic.Int32/Int64`, `slices.Contains`); no library code or public API changed ([PR#402])
+
 ## [0.15.1] - 2026-07-28
 
 Documentation-only release. No library code changed; it exists so that
@@ -611,7 +884,62 @@ This fork includes all features from robfig/cron v3 plus:
    _, err := cron.ParseStandard("*/60 * * * *") // Error: step (60) must be less than range size (60)
    ```
 
-[Unreleased]: https://github.com/netresearch/go-cron/compare/v0.15.1...HEAD
+[Unreleased]: https://github.com/netresearch/go-cron/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/netresearch/go-cron/compare/v0.18.0...v0.19.0
+[PR#448]: https://github.com/netresearch/go-cron/pull/448
+[PR#449]: https://github.com/netresearch/go-cron/pull/449
+[PR#452]: https://github.com/netresearch/go-cron/pull/452
+[PR#453]: https://github.com/netresearch/go-cron/pull/453
+[PR#454]: https://github.com/netresearch/go-cron/pull/454
+[PR#459]: https://github.com/netresearch/go-cron/pull/459
+[PR#461]: https://github.com/netresearch/go-cron/pull/461
+[PR#464]: https://github.com/netresearch/go-cron/pull/464
+[PR#465]: https://github.com/netresearch/go-cron/pull/465
+[PR#466]: https://github.com/netresearch/go-cron/pull/466
+[PR#471]: https://github.com/netresearch/go-cron/pull/471
+[PR#473]: https://github.com/netresearch/go-cron/pull/473
+[@norman-abramovitz]: https://github.com/norman-abramovitz
+[0.18.0]: https://github.com/netresearch/go-cron/compare/v0.17.0...v0.18.0
+[PR#419]: https://github.com/netresearch/go-cron/pull/419
+[PR#420]: https://github.com/netresearch/go-cron/pull/420
+[PR#421]: https://github.com/netresearch/go-cron/pull/421
+[PR#426]: https://github.com/netresearch/go-cron/pull/426
+[PR#436]: https://github.com/netresearch/go-cron/pull/436
+[PR#437]: https://github.com/netresearch/go-cron/pull/437
+[PR#438]: https://github.com/netresearch/go-cron/pull/438
+[PR#439]: https://github.com/netresearch/go-cron/pull/439
+[PR#440]: https://github.com/netresearch/go-cron/pull/440
+[PR#443]: https://github.com/netresearch/go-cron/pull/443
+[@riki137]: https://github.com/riki137
+[@mrueg]: https://github.com/mrueg
+[0.17.0]: https://github.com/netresearch/go-cron/compare/v0.16.2...v0.17.0
+[#428]: https://github.com/netresearch/go-cron/issues/428
+[PR#429]: https://github.com/netresearch/go-cron/pull/429
+[0.16.2]: https://github.com/netresearch/go-cron/compare/v0.16.1...v0.16.2
+[PR#414]: https://github.com/netresearch/go-cron/pull/414
+[PR#415]: https://github.com/netresearch/go-cron/pull/415
+[PR#416]: https://github.com/netresearch/go-cron/pull/416
+[PR#417]: https://github.com/netresearch/go-cron/pull/417
+[PR#418]: https://github.com/netresearch/go-cron/pull/418
+[PR#422]: https://github.com/netresearch/go-cron/pull/422
+[PR#423]: https://github.com/netresearch/go-cron/pull/423
+[PR#424]: https://github.com/netresearch/go-cron/pull/424
+[PR#425]: https://github.com/netresearch/go-cron/pull/425
+[PR#430]: https://github.com/netresearch/go-cron/pull/430
+[PR#432]: https://github.com/netresearch/go-cron/pull/432
+[0.16.1]: https://github.com/netresearch/go-cron/compare/v0.16.0...v0.16.1
+[PR#404]: https://github.com/netresearch/go-cron/pull/404
+[PR#405]: https://github.com/netresearch/go-cron/pull/405
+[PR#406]: https://github.com/netresearch/go-cron/pull/406
+[PR#409]: https://github.com/netresearch/go-cron/pull/409
+[PR#410]: https://github.com/netresearch/go-cron/pull/410
+[PR#411]: https://github.com/netresearch/go-cron/pull/411
+[PR#412]: https://github.com/netresearch/go-cron/pull/412
+[0.16.0]: https://github.com/netresearch/go-cron/compare/v0.15.1...v0.16.0
+[PR#402]: https://github.com/netresearch/go-cron/pull/402
+[PR#399]: https://github.com/netresearch/go-cron/pull/399
+[PR#393]: https://github.com/netresearch/go-cron/pull/393
+[@manu52697]: https://github.com/manu52697
 [0.15.1]: https://github.com/netresearch/go-cron/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/netresearch/go-cron/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/netresearch/go-cron/compare/v0.13.4...v0.14.0

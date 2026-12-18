@@ -18,6 +18,7 @@ package store
 
 import (
 	"context"
+	"slices"
 	"strconv"
 
 	basemetrics "k8s.io/component-base/metrics"
@@ -41,9 +42,27 @@ var (
 	descJobLabelsHelp          = "Kubernetes labels converted to Prometheus labels."
 	descJobLabelsDefaultLabels = []string{"namespace", "job_name"}
 	jobFailureReasons          = []string{"BackoffLimitExceeded", "DeadlineExceeded", "Evicted"}
+	// jobFailedConditionReasons is kept separate from jobFailureReasons so that
+	// adding a reason here does not add series to the stable kube_job_status_failed.
+	jobFailedConditionReasons = []string{
+		v1batch.JobReasonBackoffLimitExceeded,
+		v1batch.JobReasonDeadlineExceeded,
+		v1batch.JobReasonPodFailurePolicy,
+		v1batch.JobReasonMaxFailedIndexesExceeded,
+		v1batch.JobReasonFailedIndexes,
+	}
 )
 
+func wrapJobDefaultLabels(labels []string) []string {
+	return mergeKeys(descJobLabelsDefaultLabels, labels)
+}
+
 func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generator.FamilyGenerator {
+	statusFailedLabelKeys := []string{"reason"}
+	completeLabelKeys := []string{"condition"}
+	failedLabelKeys := []string{"condition"}
+	ownerLabelKeys := []string{"owner_kind", "owner_name", "owner_is_controller"}
+
 	return []generator.FamilyGenerator{
 		*generator.NewFamilyGeneratorWithStability(
 			descJobAnnotationsName,
@@ -67,12 +86,13 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			descJobLabelsName,
 			descJobLabelsHelp,
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapJobDefaultLabels([]string{"label_JOB_LABEL"}),
 			wrapJobFunc(func(j *v1batch.Job) *metric.Family {
 				if len(allowLabelsList) == 0 {
 					return &metric.Family{}
@@ -89,12 +109,13 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_job_info",
 			"Information about job.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapJobDefaultLabels(nil),
 			wrapJobFunc(func(_ *v1batch.Job) *metric.Family {
 				return &metric.Family{
 					Metrics: []*metric.Metric{
@@ -105,12 +126,13 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_job_created",
 			"Unix creation timestamp",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapJobDefaultLabels(nil),
 			wrapJobFunc(func(j *v1batch.Job) *metric.Family {
 				ms := []*metric.Metric{}
 
@@ -125,12 +147,13 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_job_spec_parallelism",
 			"The maximum desired number of pods the job should run at any given time.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapJobDefaultLabels(nil),
 			wrapJobFunc(func(j *v1batch.Job) *metric.Family {
 				ms := []*metric.Metric{}
 
@@ -145,12 +168,13 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_job_spec_completions",
 			"The desired number of successfully finished pods the job should be run with.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapJobDefaultLabels(nil),
 			wrapJobFunc(func(j *v1batch.Job) *metric.Family {
 				ms := []*metric.Metric{}
 
@@ -165,12 +189,13 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_job_spec_active_deadline_seconds",
 			"The duration in seconds relative to the startTime that the job may be active before the system tries to terminate it.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapJobDefaultLabels(nil),
 			wrapJobFunc(func(j *v1batch.Job) *metric.Family {
 				ms := []*metric.Metric{}
 
@@ -185,12 +210,13 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_job_status_succeeded",
 			"The number of pods which reached Phase Succeeded.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapJobDefaultLabels(nil),
 			wrapJobFunc(func(j *v1batch.Job) *metric.Family {
 				return &metric.Family{
 					Metrics: []*metric.Metric{
@@ -201,12 +227,13 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_job_status_failed",
 			"The number of pods which reached Phase Failed and the reason for failure.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapJobDefaultLabels(statusFailedLabelKeys),
 			wrapJobFunc(func(j *v1batch.Job) *metric.Family {
 				var ms []*metric.Metric
 
@@ -229,7 +256,7 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 
 							// for known reasons
 							ms = append(ms, &metric.Metric{
-								LabelKeys:   []string{"reason"},
+								LabelKeys:   statusFailedLabelKeys,
 								LabelValues: []string{reason},
 								Value:       boolFloat64(failureReason(&condition, reason)),
 							})
@@ -239,7 +266,7 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 				// for unknown reasons
 				if !reasonKnown {
 					ms = append(ms, &metric.Metric{
-						LabelKeys:   []string{"reason"},
+						LabelKeys:   statusFailedLabelKeys,
 						LabelValues: []string{""},
 						Value:       float64(j.Status.Failed),
 					})
@@ -250,12 +277,14 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		createJobStatusFailureReasonFamilyGenerator(),
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_job_status_active",
 			"The number of actively running pods.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapJobDefaultLabels(nil),
 			wrapJobFunc(func(j *v1batch.Job) *metric.Family {
 				return &metric.Family{
 					Metrics: []*metric.Metric{
@@ -286,12 +315,13 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_job_complete",
 			"The job has completed its execution.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapJobDefaultLabels(completeLabelKeys),
 			wrapJobFunc(func(j *v1batch.Job) *metric.Family {
 				ms := []*metric.Metric{}
 				for _, c := range j.Status.Conditions {
@@ -299,7 +329,7 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 						metrics := addConditionMetrics(c.Status)
 						for _, m := range metrics {
 							metric := m
-							metric.LabelKeys = []string{"condition"}
+							metric.LabelKeys = completeLabelKeys
 							ms = append(ms, metric)
 						}
 					}
@@ -310,12 +340,13 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_job_failed",
 			"The job has failed its execution.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapJobDefaultLabels(failedLabelKeys),
 			wrapJobFunc(func(j *v1batch.Job) *metric.Family {
 				ms := []*metric.Metric{}
 
@@ -324,7 +355,7 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 						metrics := addConditionMetrics(c.Status)
 						for _, m := range metrics {
 							metric := m
-							metric.LabelKeys = []string{"condition"}
+							metric.LabelKeys = failedLabelKeys
 							ms = append(ms, metric)
 						}
 					}
@@ -335,12 +366,13 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_job_status_start_time",
 			"StartTime represents time when the job was acknowledged by the Job Manager.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapJobDefaultLabels(nil),
 			wrapJobFunc(func(j *v1batch.Job) *metric.Family {
 				ms := []*metric.Metric{}
 
@@ -356,12 +388,13 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_job_status_completion_time",
 			"CompletionTime represents time when the job was completed.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapJobDefaultLabels(nil),
 			wrapJobFunc(func(j *v1batch.Job) *metric.Family {
 				ms := []*metric.Metric{}
 				if j.Status.CompletionTime != nil {
@@ -397,14 +430,14 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_job_owner",
 			"Information about the Job's owner.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapJobDefaultLabels(ownerLabelKeys),
 			wrapJobFunc(func(j *v1batch.Job) *metric.Family {
-				labelKeys := []string{"owner_kind", "owner_name", "owner_is_controller"}
 
 				owners := j.GetOwnerReferences()
 
@@ -412,7 +445,7 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 					return &metric.Family{
 						Metrics: []*metric.Metric{
 							{
-								LabelKeys:   labelKeys,
+								LabelKeys:   ownerLabelKeys,
 								LabelValues: []string{"", "", ""},
 								Value:       1,
 							},
@@ -425,13 +458,13 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 				for i, owner := range owners {
 					if owner.Controller != nil {
 						ms[i] = &metric.Metric{
-							LabelKeys:   labelKeys,
+							LabelKeys:   ownerLabelKeys,
 							LabelValues: []string{owner.Kind, owner.Name, strconv.FormatBool(*owner.Controller)},
 							Value:       1,
 						}
 					} else {
 						ms[i] = &metric.Metric{
-							LabelKeys:   labelKeys,
+							LabelKeys:   ownerLabelKeys,
 							LabelValues: []string{owner.Kind, owner.Name, "false"},
 							Value:       1,
 						}
@@ -446,15 +479,13 @@ func jobMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generat
 	}
 }
 
-func wrapJobFunc(f func(*v1batch.Job) *metric.Family) func(interface{}) *metric.Family {
-	return func(obj interface{}) *metric.Family {
+func wrapJobFunc(f func(*v1batch.Job) *metric.Family) func(any) *metric.Family {
+	return func(obj any) *metric.Family {
 		job := obj.(*v1batch.Job)
 
 		metricFamily := f(job)
 
-		for _, m := range metricFamily.Metrics {
-			m.LabelKeys, m.LabelValues = mergeKeyValues(descJobLabelsDefaultLabels, []string{job.Namespace, job.Name}, m.LabelKeys, m.LabelValues)
-		}
+		metricFamily.SetDefaultLabels(descJobLabelsDefaultLabels, job.Namespace, job.Name)
 
 		return metricFamily
 	}
@@ -478,4 +509,44 @@ func failureReason(jc *v1batch.JobCondition, reason string) bool {
 		return false
 	}
 	return jc.Reason == reason
+}
+
+// createJobStatusFailureReasonFamilyGenerator builds kube_job_status_failure_reason,
+// which reports only the failure reason that is actually set (with an Other
+// fallback), unlike kube_job_status_failed's per-known-reason 0/1 breakdown.
+func createJobStatusFailureReasonFamilyGenerator() generator.FamilyGenerator {
+	return *generator.NewFamilyGeneratorWithStability(
+		"kube_job_status_failure_reason",
+		"The reason a Job's Failed condition is currently set, if any. Emitted only for the reason that is actually set; a missing series does not mean the reason is false. An unrecognized reason is reported as Other.",
+		metric.Gauge,
+		basemetrics.ALPHA,
+		"",
+		wrapJobFunc(func(j *v1batch.Job) *metric.Family {
+			var ms []*metric.Metric
+
+			seenReasons := map[string]bool{}
+			for _, c := range j.Status.Conditions {
+				if c.Type != v1batch.JobFailed || c.Status != v1.ConditionTrue || c.Reason == "" {
+					continue
+				}
+				reason := c.Reason
+				if !slices.Contains(jobFailedConditionReasons, reason) {
+					reason = "Other"
+				}
+				if seenReasons[reason] {
+					continue
+				}
+				seenReasons[reason] = true
+				ms = append(ms, &metric.Metric{
+					LabelKeys:   []string{"reason"},
+					LabelValues: []string{reason},
+					Value:       1,
+				})
+			}
+
+			return &metric.Family{
+				Metrics: ms,
+			}
+		}),
+	)
 }

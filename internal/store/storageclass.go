@@ -40,14 +40,21 @@ var (
 	defaultVolumeBindingMode            = storagev1.VolumeBindingImmediate
 )
 
+func wrapStorageClassDefaultLabels(labels []string) []string {
+	return mergeKeys(descStorageClassLabelsDefaultLabels, labels)
+}
+
 func storageClassMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generator.FamilyGenerator {
+	infoLabelKeys := []string{"provisioner", "reclaim_policy", "volume_binding_mode"}
+
 	return []generator.FamilyGenerator{
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_storageclass_info",
 			"Information about storageclass.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapStorageClassDefaultLabels(infoLabelKeys),
 			wrapStorageClassFunc(func(s *storagev1.StorageClass) *metric.Family {
 
 				// Add default values if missing.
@@ -60,19 +67,20 @@ func storageClassMetricFamilies(allowAnnotationsList, allowLabelsList []string) 
 				}
 
 				m := metric.Metric{
-					LabelKeys:   []string{"provisioner", "reclaim_policy", "volume_binding_mode"},
+					LabelKeys:   infoLabelKeys,
 					LabelValues: []string{s.Provisioner, string(*s.ReclaimPolicy), string(*s.VolumeBindingMode)},
 					Value:       1,
 				}
 				return &metric.Family{Metrics: []*metric.Metric{&m}}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_storageclass_created",
 			"Unix creation timestamp",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapStorageClassDefaultLabels(nil),
 			wrapStorageClassFunc(func(s *storagev1.StorageClass) *metric.Family {
 				ms := []*metric.Metric{}
 				if !s.CreationTimestamp.IsZero() {
@@ -107,12 +115,13 @@ func storageClassMetricFamilies(allowAnnotationsList, allowLabelsList []string) 
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			descStorageClassLabelsName,
 			descStorageClassLabelsHelp,
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapStorageClassDefaultLabels([]string{"label_STORAGECLASS_LABEL"}),
 			wrapStorageClassFunc(func(s *storagev1.StorageClass) *metric.Family {
 				if len(allowLabelsList) == 0 {
 					return &metric.Family{}
@@ -132,15 +141,13 @@ func storageClassMetricFamilies(allowAnnotationsList, allowLabelsList []string) 
 	}
 }
 
-func wrapStorageClassFunc(f func(*storagev1.StorageClass) *metric.Family) func(interface{}) *metric.Family {
-	return func(obj interface{}) *metric.Family {
+func wrapStorageClassFunc(f func(*storagev1.StorageClass) *metric.Family) func(any) *metric.Family {
+	return func(obj any) *metric.Family {
 		storageClass := obj.(*storagev1.StorageClass)
 
 		metricFamily := f(storageClass)
 
-		for _, m := range metricFamily.Metrics {
-			m.LabelKeys, m.LabelValues = mergeKeyValues(descStorageClassLabelsDefaultLabels, []string{storageClass.Name}, m.LabelKeys, m.LabelValues)
-		}
+		metricFamily.SetDefaultLabels(descStorageClassLabelsDefaultLabels, storageClass.Name)
 
 		return metricFamily
 	}

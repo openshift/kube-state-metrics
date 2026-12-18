@@ -41,14 +41,21 @@ var (
 	descReplicaSetLabelsHelp          = "Kubernetes labels converted to Prometheus labels."
 )
 
+func wrapReplicaSetDefaultLabels(labels []string) []string {
+	return mergeKeys(descReplicaSetLabelsDefaultLabels, labels)
+}
+
 func replicaSetMetricFamilies(allowAnnotationsList, allowLabelsList []string) []generator.FamilyGenerator {
+	ownerLabelKeys := []string{"owner_kind", "owner_name", "owner_is_controller"}
+
 	return []generator.FamilyGenerator{
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_replicaset_created",
 			"Unix creation timestamp",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapReplicaSetDefaultLabels(nil),
 			wrapReplicaSetFunc(func(r *v1.ReplicaSet) *metric.Family {
 				ms := []*metric.Metric{}
 
@@ -64,12 +71,13 @@ func replicaSetMetricFamilies(allowAnnotationsList, allowLabelsList []string) []
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_replicaset_status_replicas",
 			"The number of replicas per ReplicaSet.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapReplicaSetDefaultLabels(nil),
 			wrapReplicaSetFunc(func(r *v1.ReplicaSet) *metric.Family {
 				return &metric.Family{
 					Metrics: []*metric.Metric{
@@ -80,12 +88,13 @@ func replicaSetMetricFamilies(allowAnnotationsList, allowLabelsList []string) []
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_replicaset_status_fully_labeled_replicas",
 			"The number of fully labeled replicas per ReplicaSet.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapReplicaSetDefaultLabels(nil),
 			wrapReplicaSetFunc(func(r *v1.ReplicaSet) *metric.Family {
 				return &metric.Family{
 					Metrics: []*metric.Metric{
@@ -96,17 +105,34 @@ func replicaSetMetricFamilies(allowAnnotationsList, allowLabelsList []string) []
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_replicaset_status_ready_replicas",
 			"The number of ready replicas per ReplicaSet.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapReplicaSetDefaultLabels(nil),
 			wrapReplicaSetFunc(func(r *v1.ReplicaSet) *metric.Family {
 				return &metric.Family{
 					Metrics: []*metric.Metric{
 						{
 							Value: float64(r.Status.ReadyReplicas),
+						},
+					},
+				}
+			}),
+		),
+		*generator.NewFamilyGeneratorWithStability(
+			"kube_replicaset_status_available_replicas",
+			"The number of available replicas per ReplicaSet.",
+			metric.Gauge,
+			basemetrics.ALPHA,
+			"",
+			wrapReplicaSetFunc(func(r *v1.ReplicaSet) *metric.Family {
+				return &metric.Family{
+					Metrics: []*metric.Metric{
+						{
+							Value: float64(r.Status.AvailableReplicas),
 						},
 					},
 				}
@@ -132,12 +158,13 @@ func replicaSetMetricFamilies(allowAnnotationsList, allowLabelsList []string) []
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_replicaset_status_observed_generation",
 			"The generation observed by the ReplicaSet controller.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapReplicaSetDefaultLabels(nil),
 			wrapReplicaSetFunc(func(r *v1.ReplicaSet) *metric.Family {
 				return &metric.Family{
 					Metrics: []*metric.Metric{
@@ -148,12 +175,13 @@ func replicaSetMetricFamilies(allowAnnotationsList, allowLabelsList []string) []
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_replicaset_spec_replicas",
 			"Number of desired pods for a ReplicaSet.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapReplicaSetDefaultLabels(nil),
 			wrapReplicaSetFunc(func(r *v1.ReplicaSet) *metric.Family {
 				ms := []*metric.Metric{}
 
@@ -168,12 +196,13 @@ func replicaSetMetricFamilies(allowAnnotationsList, allowLabelsList []string) []
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_replicaset_metadata_generation",
 			"Sequence number representing a specific generation of the desired state.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapReplicaSetDefaultLabels(nil),
 			wrapReplicaSetFunc(func(r *v1.ReplicaSet) *metric.Family {
 				return &metric.Family{
 					Metrics: []*metric.Metric{
@@ -184,12 +213,13 @@ func replicaSetMetricFamilies(allowAnnotationsList, allowLabelsList []string) []
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			"kube_replicaset_owner",
 			"Information about the ReplicaSet's owner.",
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapReplicaSetDefaultLabels(ownerLabelKeys),
 			wrapReplicaSetFunc(func(r *v1.ReplicaSet) *metric.Family {
 				owners := r.GetOwnerReferences()
 
@@ -197,7 +227,7 @@ func replicaSetMetricFamilies(allowAnnotationsList, allowLabelsList []string) []
 					return &metric.Family{
 						Metrics: []*metric.Metric{
 							{
-								LabelKeys:   []string{"owner_kind", "owner_name", "owner_is_controller"},
+								LabelKeys:   ownerLabelKeys,
 								LabelValues: []string{"", "", ""},
 								Value:       1,
 							},
@@ -220,7 +250,7 @@ func replicaSetMetricFamilies(allowAnnotationsList, allowLabelsList []string) []
 				}
 
 				for _, m := range ms {
-					m.LabelKeys = []string{"owner_kind", "owner_name", "owner_is_controller"}
+					m.LabelKeys = ownerLabelKeys
 					m.Value = 1
 				}
 
@@ -251,12 +281,13 @@ func replicaSetMetricFamilies(allowAnnotationsList, allowLabelsList []string) []
 				}
 			}),
 		),
-		*generator.NewFamilyGeneratorWithStability(
+		*generator.NewFamilyGeneratorWithLabels(
 			descReplicaSetLabelsName,
 			descReplicaSetLabelsHelp,
 			metric.Gauge,
 			basemetrics.STABLE,
 			"",
+			wrapReplicaSetDefaultLabels([]string{"label_REPLICASET_LABEL"}),
 			wrapReplicaSetFunc(func(r *v1.ReplicaSet) *metric.Family {
 				if len(allowLabelsList) == 0 {
 					return &metric.Family{}
@@ -276,15 +307,13 @@ func replicaSetMetricFamilies(allowAnnotationsList, allowLabelsList []string) []
 	}
 }
 
-func wrapReplicaSetFunc(f func(*v1.ReplicaSet) *metric.Family) func(interface{}) *metric.Family {
-	return func(obj interface{}) *metric.Family {
+func wrapReplicaSetFunc(f func(*v1.ReplicaSet) *metric.Family) func(any) *metric.Family {
+	return func(obj any) *metric.Family {
 		replicaSet := obj.(*v1.ReplicaSet)
 
 		metricFamily := f(replicaSet)
 
-		for _, m := range metricFamily.Metrics {
-			m.LabelKeys, m.LabelValues = mergeKeyValues(descReplicaSetLabelsDefaultLabels, []string{replicaSet.Namespace, replicaSet.Name}, m.LabelKeys, m.LabelValues)
-		}
+		metricFamily.SetDefaultLabels(descReplicaSetLabelsDefaultLabels, replicaSet.Namespace, replicaSet.Name)
 
 		return metricFamily
 	}

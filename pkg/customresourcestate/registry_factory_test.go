@@ -23,16 +23,17 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"k8s.io/utils/ptr"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/klog/v2"
 
 	"k8s.io/kube-state-metrics/v2/pkg/metric"
 )
 
-var cr map[string]interface{}
+var cr map[string]any
 
 func init() {
-	type Obj map[string]interface{}
-	type Array []interface{}
+	type Obj map[string]any
+	type Array []any
 	bytes, err := json.Marshal(Obj{
 		"spec": Obj{
 			"replicas": 1,
@@ -53,7 +54,11 @@ func init() {
 				"type-a": 1,
 				"type-b": 3,
 			},
-			"phase": "foo",
+			"phase":  "foo",
+			"sparse": Array{nil, 2},
+			"nullable": Obj{
+				"value": nil,
+			},
 			"sub": Obj{
 				"type-a": Obj{
 					"active": 1,
@@ -110,7 +115,7 @@ func init() {
 
 func Test_addPathLabels(t *testing.T) {
 	type args struct {
-		obj    interface{}
+		obj    any
 		labels map[string]valuePath
 		want   map[string]string
 	}
@@ -149,10 +154,69 @@ func Test_addPathLabels(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			m := make(map[string]string)
-			addPathLabels(tt.args.obj, tt.args.labels, m)
+			addPathLabels(tt.args.obj, tt.args.labels, nil, m)
 			assert.Equal(t, tt.args.want, m)
 		})
 	}
+}
+
+// Keys copied with a "*" label come from the object, so they must not produce
+// label names that break the scrape or spoof labels that are already set or
+// protected.
+func Test_addPathLabels_wildcardKeys(t *testing.T) {
+	obj := map[string]any{
+		"metadata": map[string]any{
+			"labels": map[string]any{
+				"":                     "empty",
+				"1password.com/vault":  "a",
+				"__name__":             "evil",
+				"customresource_kind":  "Spoofed",
+				"customresource.group": "spoofed.io",
+				"team":                 "copied",
+				"a.b":                  "first",
+				"a_b":                  "second",
+				"ok":                   "yes",
+			},
+		},
+	}
+	m := map[string]string{"team": "common"}
+	protected := map[string]string{gvkGroupLabel: "", gvkVersionLabel: "", gvkKindLabel: ""}
+	addPathLabels(obj, map[string]valuePath{
+		"*": mustCompilePath(t, "metadata", "labels"),
+	}, protected, m)
+	assert.Equal(t, map[string]string{
+		"team": "common",
+		"a_b":  "second",
+		"ok":   "yes",
+	}, m)
+
+	// A prefix makes names valid that would not be on their own.
+	m = map[string]string{}
+	addPathLabels(obj, map[string]valuePath{
+		"p_*": mustCompilePath(t, "metadata", "labels"),
+	}, protected, m)
+	assert.Equal(t, map[string]string{
+		"p_":                     "empty",
+		"p_1password_com_vault":  "a",
+		"p___name__":             "evil",
+		"p_customresource_kind":  "Spoofed",
+		"p_customresource_group": "spoofed.io",
+		"p_team":                 "copied",
+		"p_a_b":                  "second",
+		"p_ok":                   "yes",
+	}, m)
+
+	// Of two "*" entries copying the same key, the later sorted one wins, and
+	// an explicit label wins over both.
+	obj["metadata"].(map[string]any)["annotations"] = map[string]any{"ok": "annotation", "a_b": "annotation"}
+	m = map[string]string{}
+	addPathLabels(obj, map[string]valuePath{
+		"*":   mustCompilePath(t, "metadata", "labels"),
+		"*2":  mustCompilePath(t, "metadata", "annotations"),
+		"a_b": mustCompilePath(t, "metadata", "labels", "ok"),
+	}, nil, m)
+	assert.Equal(t, "annotation", m["ok"])
+	assert.Equal(t, "yes", m["a_b"])
 }
 
 // An index past the end of a list does not resolve, so it must be skipped like
@@ -161,7 +225,7 @@ func Test_addPathLabels_indexOutOfRange(t *testing.T) {
 	m := make(map[string]string)
 	addPathLabels(cr, map[string]valuePath{
 		"idx": mustCompilePath(t, "spec", "order", "5"),
-	}, m)
+	}, nil, m)
 	assert.Equal(t, map[string]string{}, m)
 }
 
@@ -187,7 +251,7 @@ func Test_newCompiledMetric_compileError(t *testing.T) {
 		{name: "stateSet labelsFromPath", m: Metric{Type: metric.StateSet, StateSet: &MetricStateSet{MetricMeta: badLabels}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := newCompiledMetric(tt.m)
+			got, err := newCompiledMetric(tt.m, nil)
 			assert.Nil(t, got)
 			assert.ErrorContains(t, err, "invalid list lookup: [Ready]")
 		})
@@ -204,25 +268,19 @@ func Test_values(t *testing.T) {
 
 	tests := []tc{
 		{name: "single", each: &compiledGauge{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "spec", "replicas"),
-			},
+			path: mustCompilePath(t, "spec", "replicas"),
 		}, wantResult: []eachValue{newEachValue(t, 1)}},
 		{name: "obj", each: &compiledGauge{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "status", "active"),
-			},
+			path:         mustCompilePath(t, "status", "active"),
 			labelFromKey: "type",
 		}, wantResult: []eachValue{
 			newEachValue(t, 1, "type", "type-a"),
 			newEachValue(t, 3, "type", "type-b"),
 		}},
 		{name: "deep obj", each: &compiledGauge{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "status", "sub"),
-				labelFromPath: map[string]valuePath{
-					"active": mustCompilePath(t, "active"),
-				},
+			path: mustCompilePath(t, "status", "sub"),
+			labelFromPath: map[string]valuePath{
+				"active": mustCompilePath(t, "active"),
 			},
 			labelFromKey: "type",
 			ValueFrom:    mustCompilePath(t, "ready"),
@@ -231,50 +289,68 @@ func Test_values(t *testing.T) {
 			newEachValue(t, 4, "type", "type-b", "active", "3"),
 		}},
 		{name: "path-relative valueFrom value", each: &compiledGauge{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "metadata"),
-				labelFromPath: map[string]valuePath{
-					"name": mustCompilePath(t, "name"),
-				},
+			path: mustCompilePath(t, "metadata"),
+			labelFromPath: map[string]valuePath{
+				"name": mustCompilePath(t, "name"),
 			},
 			ValueFrom: mustCompilePath(t, "creationTimestamp"),
 		}, wantResult: []eachValue{
 			newEachValue(t, 1.6563744e+09, "name", "foo"),
 		}},
 		{name: "non-existent path", each: &compiledGauge{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "foo"),
-				labelFromPath: map[string]valuePath{
-					"name": mustCompilePath(t, "name"),
-				},
+			path: mustCompilePath(t, "foo"),
+			labelFromPath: map[string]valuePath{
+				"name": mustCompilePath(t, "name"),
 			},
 			ValueFrom: mustCompilePath(t, "creationTimestamp"),
+		}, wantResult: nil, wantErrors: nil},
+		{name: "non-numeric value", each: &compiledGauge{
+			path: mustCompilePath(t, "metadata", "name"),
 		}, wantResult: nil, wantErrors: []error{
-			errors.New("[foo]: got nil while resolving path"),
+			errors.New("[metadata,name]: []: strconv.ParseFloat: parsing \"foo\": invalid syntax"),
 		}},
+		{name: "nil element in array", each: &compiledGauge{
+			path: mustCompilePath(t, "status", "sparse"),
+		}, wantResult: []eachValue{
+			newEachValue(t, 2),
+		}, wantErrors: nil},
+		{name: "non-existent path with nilIsZero", each: &compiledGauge{
+			path:      mustCompilePath(t, "status", "non-existent"),
+			ValueFrom: mustCompilePath(t, "value"),
+			NilIsZero: true,
+		}, wantResult: []eachValue{
+			newEachValue(t, 0),
+		}, wantErrors: nil},
+		{name: "nil value at valueFrom key in map", each: &compiledGauge{
+			path:         mustCompilePath(t, "status", "nullable"),
+			labelFromKey: "key",
+			ValueFrom:    mustCompilePath(t, "value"),
+		}, wantResult: nil, wantErrors: nil},
+		{name: "nil value at valueFrom key in map with nilIsZero", each: &compiledGauge{
+			path:         mustCompilePath(t, "status", "nullable"),
+			labelFromKey: "key",
+			ValueFrom:    mustCompilePath(t, "value"),
+			NilIsZero:    true,
+		}, wantResult: []eachValue{
+			newEachValue(t, 0, "key", "value"),
+		}, wantErrors: nil},
 		{name: "exist path but valueFrom path is non-existent single", each: &compiledGauge{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "spec", "replicas"),
-			},
+			path:      mustCompilePath(t, "spec", "replicas"),
 			ValueFrom: mustCompilePath(t, "non-existent"),
 		}, wantResult: nil, wantErrors: nil,
 		},
 		{name: "exist path but valueFrom path non-existent array", each: &compiledGauge{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "status", "condition_values"),
-				labelFromPath: map[string]valuePath{
-					"name": mustCompilePath(t, "name"),
-				},
+			path: mustCompilePath(t, "status", "condition_values"),
+			labelFromPath: map[string]valuePath{
+				"name": mustCompilePath(t, "name"),
 			},
 			ValueFrom: mustCompilePath(t, "non-existent"),
 		}, wantResult: nil, wantErrors: nil,
 		},
 		{name: "array", each: &compiledGauge{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "status", "condition_values"),
-				labelFromPath: map[string]valuePath{
-					"name": mustCompilePath(t, "name"),
-				},
+			path: mustCompilePath(t, "status", "condition_values"),
+			labelFromPath: map[string]valuePath{
+				"name": mustCompilePath(t, "name"),
 			},
 			ValueFrom: mustCompilePath(t, "value"),
 		}, wantResult: []eachValue{
@@ -282,90 +358,68 @@ func Test_values(t *testing.T) {
 			newEachValue(t, 66, "name", "b"),
 		}},
 		{name: "timestamp", each: &compiledGauge{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "metadata", "creationTimestamp"),
-			},
+			path: mustCompilePath(t, "metadata", "creationTimestamp"),
 		}, wantResult: []eachValue{
 			newEachValue(t, 1656374400),
 		}},
 		{name: "quantity_milli", each: &compiledGauge{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "status", "quantity_milli"),
-			},
+			path: mustCompilePath(t, "status", "quantity_milli"),
 		}, wantResult: []eachValue{
 			newEachValue(t, 0.25),
 		}},
 		{name: "quantity_binarySI", each: &compiledGauge{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "status", "quantity_binarySI"),
-			},
+			path: mustCompilePath(t, "status", "quantity_binarySI"),
 		}, wantResult: []eachValue{
 			newEachValue(t, 5.36870912e+09),
 		}},
 		{name: "percentage", each: &compiledGauge{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "status", "percentage"),
-			},
+			path: mustCompilePath(t, "status", "percentage"),
 		}, wantResult: []eachValue{
 			newEachValue(t, 0.28),
 		}},
 		{name: "path-relative valueFrom percentage", each: &compiledGauge{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "metadata"),
-				labelFromPath: map[string]valuePath{
-					"name": mustCompilePath(t, "name"),
-				},
+			path: mustCompilePath(t, "metadata"),
+			labelFromPath: map[string]valuePath{
+				"name": mustCompilePath(t, "name"),
 			},
 			ValueFrom: mustCompilePath(t, "percentage"),
 		}, wantResult: []eachValue{
 			newEachValue(t, 0.39, "name", "foo"),
 		}},
 		{name: "boolean_string", each: &compiledGauge{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "spec", "paused"),
-			},
+			path:      mustCompilePath(t, "spec", "paused"),
 			NilIsZero: true,
 		}, wantResult: []eachValue{
 			newEachValue(t, 0),
 		}},
 		{name: "info", each: &compiledInfo{
-			compiledCommon: compiledCommon{
-				labelFromPath: map[string]valuePath{
-					"version": mustCompilePath(t, "spec", "version"),
-				},
+			labelFromPath: map[string]valuePath{
+				"version": mustCompilePath(t, "spec", "version"),
 			},
 		}, wantResult: []eachValue{
 			newEachValue(t, 1, "version", "v0.0.0"),
 		}},
 		{name: "info nil path", each: &compiledInfo{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "does", "not", "exist"),
-			},
+			path: mustCompilePath(t, "does", "not", "exist"),
 		}, wantResult: nil},
 		{name: "info label from key", each: &compiledInfo{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "status", "active"),
-			},
+			path:         mustCompilePath(t, "status", "active"),
 			labelFromKey: "type",
 		}, wantResult: []eachValue{
 			newEachValue(t, 1, "type", "type-a"),
 			newEachValue(t, 1, "type", "type-b"),
 		}},
 		{name: "info label from path", each: &compiledInfo{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "status", "sub"),
-				labelFromPath: map[string]valuePath{
-					"active": mustCompilePath(t, "active"),
-				},
+			path: mustCompilePath(t, "status", "sub"),
+			labelFromPath: map[string]valuePath{
+				"active": mustCompilePath(t, "active"),
 			},
 		}, wantResult: []eachValue{
 			newEachValue(t, 1, "active", "1"),
 			newEachValue(t, 1, "active", "3"),
 		}},
 		{name: "stateset", each: &compiledStateSet{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "status", "phase"),
-			},
+			path:      mustCompilePath(t, "status", "phase"),
 			LabelName: "phase",
 			List:      []string{"foo", "bar"},
 		}, wantResult: []eachValue{
@@ -373,33 +427,25 @@ func Test_values(t *testing.T) {
 			newEachValue(t, 1, "phase", "foo"),
 		}},
 		{name: "stateset nil path", each: &compiledStateSet{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "does", "not", "exist"),
-			},
+			path:      mustCompilePath(t, "does", "not", "exist"),
 			LabelName: "phase",
 			List:      []string{"foo", "bar"},
 		}, wantResult: nil, wantErrors: nil},
 		{name: "stateset nil valueFrom", each: &compiledStateSet{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "status"),
-			},
+			path:      mustCompilePath(t, "status"),
 			ValueFrom: mustCompilePath(t, "does", "not", "exist"),
 			LabelName: "phase",
 			List:      []string{"foo", "bar"},
 		}, wantResult: nil, wantErrors: nil},
 		{name: "stateset non-string value", each: &compiledStateSet{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "spec", "replicas"),
-			},
+			path:      mustCompilePath(t, "spec", "replicas"),
 			LabelName: "phase",
 			List:      []string{"1", "2"},
 		}, wantResult: nil, wantErrors: []error{
 			errors.New("[spec,replicas]: expected value for path to be string, got float64"),
 		}},
 		{name: "stateset non-string valueFrom", each: &compiledStateSet{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "status"),
-			},
+			path:      mustCompilePath(t, "status"),
 			ValueFrom: mustCompilePath(t, "uptime"),
 			LabelName: "phase",
 			List:      []string{"foo", "bar"},
@@ -407,18 +453,14 @@ func Test_values(t *testing.T) {
 			errors.New("[status,uptime]: expected value for path to be string, got float64"),
 		}},
 		{name: "status_conditions", each: &compiledGauge{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "status", "conditions", "[type=Ready]", "status"),
-			},
+			path: mustCompilePath(t, "status", "conditions", "[type=Ready]", "status"),
 		}, wantResult: []eachValue{
 			newEachValue(t, 1),
 		}},
 		{name: "status_conditions_all", each: &compiledGauge{
-			compiledCommon: compiledCommon{
-				path: mustCompilePath(t, "status", "conditions"),
-				labelFromPath: map[string]valuePath{
-					"type": mustCompilePath(t, "type"),
-				},
+			path: mustCompilePath(t, "status", "conditions"),
+			labelFromPath: map[string]valuePath{
+				"type": mustCompilePath(t, "type"),
 			},
 			ValueFrom: mustCompilePath(t, "status"),
 		}, wantResult: []eachValue{
@@ -426,10 +468,8 @@ func Test_values(t *testing.T) {
 			newEachValue(t, 1, "type", "Ready"),
 		}},
 		{name: "= expression matching", each: &compiledInfo{
-			compiledCommon: compiledCommon{
-				labelFromPath: map[string]valuePath{
-					"bar": mustCompilePath(t, "metadata", "annotations", "bar=baz"),
-				},
+			labelFromPath: map[string]valuePath{
+				"bar": mustCompilePath(t, "metadata", "annotations", "bar=baz"),
 			},
 		}, wantResult: []eachValue{
 			newEachValue(t, 1, "bar", "baz"),
@@ -545,7 +585,7 @@ func Test_fullName(t *testing.T) {
 		{
 			name: "no prefix",
 			args: args{
-				resource: r(ptr.To("")),
+				resource: r(new("")),
 				f:        count,
 			},
 			want: "count",
@@ -553,7 +593,7 @@ func Test_fullName(t *testing.T) {
 		{
 			name: "custom",
 			args: args{
-				resource: r(ptr.To("bar_baz")),
+				resource: r(new("bar_baz")),
 				f:        count,
 			},
 			want: "bar_baz_count",
@@ -585,9 +625,9 @@ func Test_valuePath_Get(t *testing.T) {
 	type testCase struct {
 		name string
 		p    []string
-		want interface{}
+		want any
 	}
-	tt := func(name string, want interface{}, path ...string) testCase {
+	tt := func(name string, want any, path ...string) testCase {
 		return testCase{
 			name: name,
 			p:    path,
@@ -632,4 +672,74 @@ func mustCompilePath(t *testing.T, path ...string) valuePath {
 		t.Fatalf("path %v: %v", path, err)
 	}
 	return out
+}
+
+// Wildcard resolution compiles one Resource copy per GVK off a shared
+// CommonLabels map, so writing GVK labels into it would clobber every copy.
+func Test_compile_doesNotShareCommonLabels(t *testing.T) {
+	configured := map[string]string{"team": "myteam"}
+	base := Resource{
+		Labels: Labels{CommonLabels: configured},
+		Metrics: []Generator{{
+			Name: "foo",
+			Each: Metric{Type: metric.Gauge, Gauge: &MetricGauge{MetricMeta: MetricMeta{Path: []string{"status"}}}},
+		}},
+	}
+
+	v1 := base
+	v1.GroupVersionKind = GroupVersionKind{Group: "myteam.io", Version: "v1", Kind: "Foo"}
+	familiesV1, err := compile(v1)
+	assert.NoError(t, err)
+
+	v2 := base
+	v2.GroupVersionKind = GroupVersionKind{Group: "myteam.io", Version: "v2", Kind: "Bar"}
+	familiesV2, err := compile(v2)
+	assert.NoError(t, err)
+
+	assert.Equal(t, "v1", familiesV1[0].Labels[customResourceState+"_version"])
+	assert.Equal(t, "Foo", familiesV1[0].Labels[customResourceState+"_kind"])
+	assert.Equal(t, "v2", familiesV2[0].Labels[customResourceState+"_version"])
+	assert.Equal(t, "Bar", familiesV2[0].Labels[customResourceState+"_kind"])
+
+	assert.Equal(t, map[string]string{"team": "myteam"}, configured)
+}
+
+// commonLabels only fill in labels an each value has not set, so keys copied
+// by an each-level "*" must not replace them, while an explicit each-level
+// label still may.
+func Test_generate_wildcardKeepsCommonLabels(t *testing.T) {
+	obj := map[string]any{
+		"metadata": map[string]any{
+			"labels": map[string]any{"team": "copied", "env": "copied", "app": "foo"},
+		},
+	}
+	families, err := compile(Resource{
+		GroupVersionKind: GroupVersionKind{Group: "myteam.io", Version: "v1", Kind: "Foo"},
+		Labels:           Labels{CommonLabels: map[string]string{"team": "common", "env": "common"}},
+		Metrics: []Generator{{
+			Name: "foo_info",
+			Each: Metric{Type: metric.Info, Info: &MetricInfo{MetricMeta: MetricMeta{
+				LabelsFromPath: map[string][]string{
+					"*":   {"metadata", "labels"},
+					"env": {"metadata", "labels", "env"},
+				},
+			}}},
+		}},
+	})
+	assert.NoError(t, err)
+
+	got := generate(&unstructured.Unstructured{Object: obj}, families[0], klog.V(0))
+	assert.Len(t, got.Metrics, 1)
+	labels := map[string]string{}
+	for i, k := range got.Metrics[0].LabelKeys {
+		labels[k] = got.Metrics[0].LabelValues[i]
+	}
+	assert.Equal(t, map[string]string{
+		"team":          "common",
+		"env":           "copied",
+		"app":           "foo",
+		gvkGroupLabel:   "myteam.io",
+		gvkVersionLabel: "v1",
+		gvkKindLabel:    "Foo",
+	}, labels)
 }

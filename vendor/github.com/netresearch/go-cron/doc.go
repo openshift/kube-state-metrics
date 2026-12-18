@@ -16,7 +16,7 @@ Import it in your program as:
 
 	import "github.com/netresearch/go-cron"
 
-It requires Go 1.25 or later.
+It requires Go 1.26 or later.
 
 # Usage
 
@@ -158,6 +158,13 @@ With DowOrDom enabled, the schedule matches if either field matches (OR logic):
 
 	0 0 15 * FRI      - 15th of month OR any Friday (legacy behavior)
 
+DowOrDom treats a stepped wildcard (*\/2) as restricted, as robfig/cron did.
+Vixie cron treats any field starting with * as a wildcard. Add StepWildcard
+for that behavior:
+
+	0 0 *\/2 * MON     - odd days that are also Mondays (StepWildcard)
+	0 0 *\/2 * MON     - odd days OR any Monday (DowOrDom alone)
+
 # Extended Syntax (Optional)
 
 The following extended syntax is available when enabled via parser options.
@@ -233,6 +240,57 @@ Combined Examples
 	0 12 * * MON#L    - Noon on the last Monday of every month
 	0 12 1,15,L * *   - Noon on the 1st, 15th, and last day of every month
 
+# Hash Expressions ( H )
+
+H spreads jobs that share a spec over the range of a field, as in Jenkins:
+instead of every job running at minute 0, each runs at a minute chosen from
+a hash (FNV-1a) of its hash key. Two keys can still choose the same value. The same key always gives the same values,
+so the schedule is stable across restarts and hosts. Requires the Hash option
+(included in FullParser):
+
+	parser := cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Hash)
+	sched, err := parser.ParseWithHashKey("H * * * *", "job-a") // minute 54 of every hour
+
+The forms, with the values they select for the keys shown (minutes field):
+
+	H            - one value of the field                      (job-a: 54; job-b: 23)
+	H/15         - every 15 values, from an offset below 15    (my-job: 7, 22, 37, 52)
+	H(0-29)      - one value of the range 0-29                 (early-job: 18)
+	H(0-29)/10   - every 10 values within 0-29, from an offset (job-a: 4, 14, 24)
+
+The bounds of H(a-b) are numbers; names such as H(MON-FRI) are not accepted.
+H(a-b) may wrap around like a plain range, e.g. H(22-2) in the hours field.
+H/1 selects every value of its field or range, as a step of 1 does in a
+plain range. With DowOrDom, H/1 in a day field counts as a list of values
+(like 1-31), not as a wildcard, so 0 0 H/1 * MON runs daily. A step at or above the size of the range selects one value of
+the range: H(0-5)/10 is one minute between 0 and 5 (job-a: 4).
+
+H is accepted in the seconds, minutes, hours, day-of-month, month and
+day-of-week fields, also as an item of a list (H,30). The year field does not
+accept H. In the day-of-month field, H can choose 29-31, which short months
+lack; use H(1-28) for a day that occurs every month.
+
+In the day-of-week field, H chooses among the seven days, and Sunday counts
+once although it can be written as 0 or 7: H selects each day equally often,
+and steps walk the seven days (H/2 selects Sunday, Tuesday, Thursday and
+Saturday or Monday, Wednesday and Friday).
+
+	0 0 * * H        - midnight on one day of the week (job-a: Saturday)
+	0 0 * * H(1-5)   - midnight on one weekday         (job-a: Friday)
+
+On a Cron with the built-in Parser, a named job uses its name as the key, so
+jobs with the same H spec are spread without further setup:
+
+	c.AddFunc("H * * * *", backup, cron.WithName("job-a")) // minute 54
+	c.AddFunc("H * * * *", report, cron.WithName("job-b")) // minute 23
+
+Renaming a job moves it to other values. An unnamed job uses the key from
+Parser.WithHashKey, which sets one key for every spec the parser reads.
+Parser.ParseWithHashKey sets the key for one spec; add the result with
+Cron.ScheduleJob for a key that differs from the name. Without a key, or
+without the Hash option, a spec containing H is an error.
+AnalyzeSpecWithHash analyzes a spec with H for a given key.
+
 # Predefined schedules
 
 You may use one of several pre-defined schedules in place of a cron expression.
@@ -261,6 +319,20 @@ For example, "@every 1h30m10s" would indicate a schedule that activates after
 Note: The interval does not take the job runtime into account.  For example,
 if a job takes 3 minutes to run, and it is scheduled to run every 5 minutes,
 it will have only 2 minutes of idle time between each run.
+
+Because @every counts from the start, a restart moves its next run: a
+scheduler restarted more often than the interval never runs the job, and
+several instances never share a scheduled time. Two more descriptors fix the
+meaning of an interval regardless of the parser:
+
+	@every_aligned <duration> | Multiples of the duration since 1970-01-01 00:00 UTC
+	@every_start <duration>   | From the start, like @every by default
+
+"@every_aligned 1h" runs at every full hour UTC, whenever the scheduler
+started, so restarts do not delay it and SkipDuplicateRuns can deduplicate
+it across instances. An application can make plain @every aligned for all
+specs with the AlignEvery parse option; @every_start then still counts from
+the start. See ADR-026.
 
 # Time zones
 
@@ -304,13 +376,21 @@ cases is critical for time-sensitive scheduling.
 
 Spring Forward (clocks skip an hour):
   - Jobs scheduled during the skipped hour run immediately after the transition
-  - Example: A 2:30 AM job during US spring DST runs at 3:00 AM
+  - Example: A 2:30 AM job during US spring DST runs at 3:30 AM
+  - Prev reports that run as well, so it agrees with Next
   - Jobs scheduled exactly at the transition boundary may run immediately
 
 Fall Back (clocks repeat an hour):
-  - Jobs run only during the first occurrence of the repeated hour
-  - The second occurrence is skipped to prevent duplicate runs
-  - ⚠️ Note: This means jobs scheduled in the repeated hour run once, not twice
+  - A job at fixed times (30 1 * * *, 0,30 1 * * *) runs each time once: during
+    the first occurrence of the repeated hour, or during the second if the
+    entry did not run it in the first (added, paused or restarted in between)
+  - A time in the second occurrence also runs if the spec matches the wall
+    time one repeat length earlier or later; so a job that runs every hour or
+    more often (0 * * * *, or every 5 minutes) keeps its rhythm in a zone that
+    repeats a full hour. Where the repeat is 30 minutes (Lord Howe Island),
+    every 20 minutes runs 01:40 once
+  - Intervals (@every, @every_start, @every_aligned) count elapsed time and run
+    in both occurrences
 
 Midnight Doesn't Exist:
   - Some DST transitions skip midnight entirely (e.g., São Paulo, Brazil)
@@ -323,7 +403,8 @@ Midnight Doesn't Exist:
 
 ⚠️ Important Edge Cases:
   - Jobs during spring-forward gap: Run immediately after transition
-  - Jobs during fall-back repeat: Run only on first occurrence
+  - Jobs during fall-back repeat: fixed times run once, hourly or more frequent
+    jobs keep their rhythm (with the limits listed under Fall Back)
   - Multi-timezone systems: Each job uses its configured timezone independently
   - Leap seconds: Not handled; use NTP-synced systems for best results
 
@@ -643,6 +724,8 @@ Use BlockUntil for synchronization in tests with multiple timers:
 
 Input Validation:
   - Cron specifications are limited to 1024 characters (MaxSpecLength)
+  - A year field can select at most 100000 years, so 1-99999 parses and
+    1-2147483647 is an error
   - Timezone specifications are validated against Go's time.LoadLocation
   - Path traversal attempts in timezone strings (e.g., "../etc/passwd") are rejected
 

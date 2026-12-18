@@ -288,60 +288,6 @@ func TestKubeLabelsToPrometheusLabels(t *testing.T) {
 
 }
 
-func TestMergeKeyValues(t *testing.T) {
-	testCases := []struct {
-		name               string
-		keyValuePairSlices [][]string
-		expectKeys         []string
-		expectValues       []string
-	}{
-		{
-			name: "singlePair",
-			keyValuePairSlices: [][]string{
-				{"keyA", "keyB", "keyC"},
-				{"valueA", "valueB", "valueC"},
-			},
-			expectKeys:   []string{"keyA", "keyB", "keyC"},
-			expectValues: []string{"valueA", "valueB", "valueC"},
-		},
-		{
-			name: "evenPair",
-			keyValuePairSlices: [][]string{
-				{"keyA", "keyB", "keyC"},
-				{"valueA", "valueB", "valueC"},
-				{"keyX", "keyY", "keyZ"},
-				{"valueX", "valueY", "valueZ"},
-			},
-			expectKeys:   []string{"keyA", "keyB", "keyC", "keyX", "keyY", "keyZ"},
-			expectValues: []string{"valueA", "valueB", "valueC", "valueX", "valueY", "valueZ"},
-		},
-		{
-			name: "oddPair",
-			keyValuePairSlices: [][]string{
-				{"keyA", "keyB", "keyC"},
-				{"valueA", "valueB", "valueC"},
-				{"keyX", "keyY", "keyZ"},
-				{"valueX", "valueY", "valueZ"},
-				{"keyM", "keyN", "keyP"},
-				{"valueM", "valueN", "valueP"},
-			},
-			expectKeys:   []string{"keyA", "keyB", "keyC", "keyX", "keyY", "keyZ", "keyM", "keyN", "keyP"},
-			expectValues: []string{"valueA", "valueB", "valueC", "valueX", "valueY", "valueZ", "valueM", "valueN", "valueP"},
-		},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			gotKeys, gotValues := mergeKeyValues(tc.keyValuePairSlices...)
-			if !slices.Equal(gotKeys, tc.expectKeys) {
-				t.Errorf("mergeKeyValues() got = %v, want %v", gotKeys, tc.expectKeys)
-			}
-			if !slices.Equal(gotValues, tc.expectValues) {
-				t.Errorf("mergeKeyValues() got1 = %v, want %v", gotValues, tc.expectValues)
-			}
-		})
-	}
-}
-
 func TestCreatePrometheusLabelKeysValues(t *testing.T) {
 	testCases := []struct {
 		name         string
@@ -427,6 +373,56 @@ func TestCreatePrometheusLabelKeysValues(t *testing.T) {
 			allowList:    []string{"keyA", "*"},
 			expectKeys:   []string{"metric_key_a"},
 			expectValues: []string{"valueA"},
+		},
+		{
+			name: "fullWildcardSkipsLastAppliedConfiguration",
+			kubeData: map[string]string{
+				"keyA": "valueA",
+				"kubectl.kubernetes.io/last-applied-configuration": `{"data":{"key":"dmFsdWU="}}`,
+			},
+			allowList:    []string{"*"},
+			expectKeys:   []string{"metric_key_a"},
+			expectValues: []string{"valueA"},
+		},
+		{
+			name: "partialWildcardSkipsLastAppliedConfiguration",
+			kubeData: map[string]string{
+				"kubectl.kubernetes.io/default-container":          "app",
+				"kubectl.kubernetes.io/last-applied-configuration": `{"data":{"key":"dmFsdWU="}}`,
+			},
+			allowList:    []string{"kubectl.kubernetes.io/*"},
+			expectKeys:   []string{"metric_kubectl_kubernetes_io_default_container"},
+			expectValues: []string{"app"},
+		},
+		{
+			name: "exactKeyMatchesLastAppliedConfiguration",
+			kubeData: map[string]string{
+				"keyA": "valueA",
+				"kubectl.kubernetes.io/last-applied-configuration": `{"kind":"Pod"}`,
+			},
+			allowList:    []string{"kubectl.kubernetes.io/last-applied-configuration"},
+			expectKeys:   []string{"metric_kubectl_kubernetes_io_last_applied_configuration"},
+			expectValues: []string{`{"kind":"Pod"}`},
+		},
+		{
+			name: "fullWildcardWithExactLastAppliedConfiguration",
+			kubeData: map[string]string{
+				"keyA": "valueA",
+				"kubectl.kubernetes.io/last-applied-configuration": `{"kind":"Pod"}`,
+			},
+			allowList:    []string{"*", "kubectl.kubernetes.io/last-applied-configuration"},
+			expectKeys:   []string{"metric_key_a", "metric_kubectl_kubernetes_io_last_applied_configuration"},
+			expectValues: []string{"valueA", `{"kind":"Pod"}`},
+		},
+		{
+			name: "partialWildcardWithExactLastAppliedConfiguration",
+			kubeData: map[string]string{
+				"kubectl.kubernetes.io/default-container":          "app",
+				"kubectl.kubernetes.io/last-applied-configuration": `{"kind":"Pod"}`,
+			},
+			allowList:    []string{"kubectl.kubernetes.io/*", "kubectl.kubernetes.io/last-applied-configuration"},
+			expectKeys:   []string{"metric_kubectl_kubernetes_io_default_container", "metric_kubectl_kubernetes_io_last_applied_configuration"},
+			expectValues: []string{"app", `{"kind":"Pod"}`},
 		},
 		{
 			// "*key*" has two wildcards; without the over-wildcard guard it would be truncated
@@ -559,10 +555,51 @@ func TestExpandWildcard(t *testing.T) {
 	}
 }
 
+func TestSanitizeLabelName(t *testing.T) {
+	cases := map[string]string{
+		"":                       "",
+		"simple":                 "simple",
+		"already_valid_Name9":    "already_valid_Name9",
+		"app.kubernetes.io/name": "app_kubernetes_io_name",
+		"foo-bar":                "foo_bar",
+		"-leading":               "_leading",
+		"trailing/":              "trailing_",
+		"ünïcode":                "_n_code",
+	}
+	for in, want := range cases {
+		if got := SanitizeLabelName(in); got != want {
+			t.Errorf("SanitizeLabelName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestToSnakeCase(t *testing.T) {
+	// Expected values mirror the regexp `([a-z0-9])([A-Z])` -> `${1}_${2}`
+	// followed by lower-casing, including its non-overlapping matches.
+	cases := map[string]string{
+		"":             "",
+		"lower":        "lower",
+		"fooBar":       "foo_bar",
+		"fooBarBaz":    "foo_bar_baz",
+		"aBC":          "a_bc",
+		"aBcD":         "a_bc_d",
+		"ABC":          "abc",
+		"a_B":          "a_b",
+		"9A":           "9_a",
+		"_A":           "_a",
+		"fooBar_Baz9X": "foo_bar_baz9_x",
+	}
+	for in, want := range cases {
+		if got := toSnakeCase(in); got != want {
+			t.Errorf("toSnakeCase(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func BenchmarkMapToPrometheusLabels(b *testing.B) {
 	for _, n := range []int{4, 8, 32} {
 		labels := make(map[string]string, n)
-		for i := 0; i < n; i++ {
+		for i := range n {
 			labels[fmt.Sprintf("app.kubernetes.io/component-%d", i)] = fmt.Sprintf("value-%d", i)
 		}
 
@@ -582,4 +619,16 @@ func BenchmarkMapToPrometheusLabels(b *testing.B) {
 			_, _ = mapToPrometheusLabels(conflicting, "label")
 		}
 	})
+}
+
+func TestMergeKeys(t *testing.T) {
+	got := mergeKeys(
+		[]string{"keyA", "keyB"},
+		nil,
+		[]string{"keyC"},
+	)
+	want := []string{"keyA", "keyB", "keyC"}
+	if !slices.Equal(got, want) {
+		t.Errorf("mergeKeys() got = %v, want %v", got, want)
+	}
 }

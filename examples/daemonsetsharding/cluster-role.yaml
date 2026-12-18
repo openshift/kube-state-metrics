@@ -4,7 +4,7 @@ metadata:
   labels:
     app.kubernetes.io/component: exporter
     app.kubernetes.io/name: kube-state-metrics
-    app.kubernetes.io/version: 2.20.0
+    app.kubernetes.io/version: 2.21.0
   name: kube-state-metrics
 rules:
   - apiGroups:
@@ -74,6 +74,7 @@ rules:
       - certificates.k8s.io
     resources:
       - certificatesigningrequests
+      - clustertrustbundles
     verbs:
       - list
       - watch
@@ -89,6 +90,7 @@ rules:
     resources:
       - storageclasses
       - volumeattachments
+      - volumeattributesclasses
     verbs:
       - list
       - watch
@@ -117,6 +119,17 @@ rules:
       - coordination.k8s.io
     resources:
       - leases
+    verbs:
+      - list
+      - watch
+  - apiGroups:
+      - resource.k8s.io
+    resources:
+      - deviceclasses
+      - devicetaintrules
+      - resourceclaims
+      - resourceclaimtemplates
+      - resourceslices
     verbs:
       - list
       - watch

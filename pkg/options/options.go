@@ -17,15 +17,22 @@ limitations under the License.
 package options
 
 import (
+	"bytes"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"maps"
+	"math"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/prometheus/common/version"
 	"github.com/spf13/cobra"
 	"k8s.io/klog/v2"
+	yaml "sigs.k8s.io/yaml/goyaml.v3"
 )
 
 var (
@@ -47,15 +54,10 @@ type Options struct {
 	MetricOptInList      MetricSet       `yaml:"metric_opt_in_list"`
 	Resources            ResourceSet     `yaml:"resources"`
 
-	cmd                      *cobra.Command
-	Apiserver                string `yaml:"apiserver"`
-	CustomResourceConfig     string `yaml:"custom_resource_config"`
-	CustomResourceConfigFile string `yaml:"custom_resource_state_config_file"`
-	// CustomResourceConfigFileDeprecated preserves backward compatibility with the
-	// pre-v2.17 config key `custom_resource_config_file`. Honored as an alias when
-	// the canonical `custom_resource_state_config_file` is not set; emits a
-	// deprecation warning at startup. Will be removed in a future release.
-	CustomResourceConfigFileDeprecated      string   `yaml:"custom_resource_config_file"`
+	cmd                                     *cobra.Command
+	Apiserver                               string   `yaml:"apiserver"`
+	CustomResourceConfig                    string   `yaml:"custom_resource_config"`
+	CustomResourceConfigFile                string   `yaml:"custom_resource_state_config_file"`
 	ContinueWithoutCustomResourceConfigFile bool     `yaml:"continue_without_custom_resource_state_config_file"`
 	Host                                    string   `yaml:"host"`
 	Kubeconfig                              string   `yaml:"kubeconfig"`
@@ -65,8 +67,8 @@ type Options struct {
 	TLSConfig                               string   `yaml:"tls_config"`
 	TelemetryHost                           string   `yaml:"telemetry_host"`
 
-	Config                string
-	ContinueWithoutConfig bool `yaml:"continue_without_config"`
+	Config                string `yaml:"-"`
+	ContinueWithoutConfig bool   `yaml:"-"`
 
 	Namespaces              NamespaceList `yaml:"namespaces"`
 	NamespacesDenylist      NamespaceList `yaml:"namespaces_denylist"`
@@ -78,12 +80,15 @@ type Options struct {
 	ServerWriteTimeout      time.Duration `yaml:"server_write_timeout"`
 	ServerIdleTimeout       time.Duration `yaml:"server_idle_timeout"`
 	ServerReadHeaderTimeout time.Duration `yaml:"server_read_header_timeout"`
+	ShutdownDelay           time.Duration `yaml:"shutdown_delay"`
+
+	AutoGoMemlimitRefreshInterval time.Duration `yaml:"auto-gomemlimit-refresh-interval"`
 
 	Shard                int32 `yaml:"shard"`
 	AutoGoMemlimit       bool  `yaml:"auto-gomemlimit"`
 	CustomResourcesOnly  bool  `yaml:"custom_resources_only"`
 	EnableGZIPEncoding   bool  `yaml:"enable_gzip_encoding"`
-	Help                 bool  `yaml:"help"`
+	Help                 bool  `yaml:"-"`
 	TrackUnscheduledPods bool  `yaml:"track_unscheduled_pods"`
 	UseAPIServerCache    bool  `yaml:"use_api_server_cache"`
 	ObjectLimit          int64 `yaml:"object_limit"`
@@ -93,6 +98,83 @@ type Options struct {
 // GetConfigFile is the getter for --config value.
 func GetConfigFile(opt Options) string {
 	return opt.Config
+}
+
+// UnmarshalConfigFile decodes the options config file onto o. Keys that do not
+// match an option are rejected rather than ignored, so a typo or a removed key
+// fails loudly instead of silently leaving the option at its previous value.
+// Any document after the first must be empty, as its keys would otherwise be
+// ignored without being checked. o is only changed if the file is accepted.
+func UnmarshalConfigFile(configFile []byte, o *Options) error {
+	// Decoded onto a copy, as decoding goes on past a value of the wrong type
+	// and would leave o with part of a rejected file.
+	next := o.Clone()
+	// A set the file gives replaces the one from the command line, as it does
+	// for the run, instead of being added to it: decoding into a map that
+	// already has keys keeps them. Sets the file leaves out or empty keep their
+	// command line value, see keepCommandLineSets.
+	next.Resources, next.MetricAllowlist, next.MetricDenylist, next.MetricOptInList = nil, nil, nil, nil
+	dec := yaml.NewDecoder(bytes.NewReader(configFile))
+	dec.KnownFields(true)
+	if err := dec.Decode(next); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return explainRemovedKeys(err)
+	}
+	for {
+		var extra yaml.Node
+		if err := dec.Decode(&extra); err != nil {
+			if errors.Is(err, io.EOF) {
+				keepCommandLineSets(next, o)
+				*o = *next
+				return nil
+			}
+			return err
+		}
+		if !isEmptyDocument(&extra) {
+			return errors.New("the options config file must contain a single YAML document")
+		}
+	}
+}
+
+// keepCommandLineSets gives next the sets of cmdline that the options config
+// file leaves out or empty, as the run keeps those from the command line.
+func keepCommandLineSets(next, cmdline *Options) {
+	if len(next.Resources) == 0 {
+		next.Resources = maps.Clone(cmdline.Resources)
+	}
+	if len(next.MetricAllowlist) == 0 {
+		next.MetricAllowlist = maps.Clone(cmdline.MetricAllowlist)
+	}
+	if len(next.MetricDenylist) == 0 {
+		next.MetricDenylist = maps.Clone(cmdline.MetricDenylist)
+	}
+	if len(next.MetricOptInList) == 0 {
+		next.MetricOptInList = maps.Clone(cmdline.MetricOptInList)
+	}
+}
+
+// removedConfigFileKeys maps keys that the options config file no longer
+// accepts to the keys that replace them.
+var removedConfigFileKeys = map[string]string{
+	"custom_resource_config_file": "custom_resource_state_config_file",
+}
+
+// explainRemovedKeys adds the replacement of a removed key to the decoding
+// error that rejects it, which otherwise reads like a typo.
+func explainRemovedKeys(err error) error {
+	for removed, replacement := range removedConfigFileKeys {
+		if strings.Contains(err.Error(), "field "+removed+" not found") {
+			return fmt.Errorf("%w: the %s key has been removed, use %s instead", err, removed, replacement)
+		}
+	}
+	return err
+}
+
+// isEmptyDocument reports whether a decoded YAML document holds no value.
+func isEmptyDocument(doc *yaml.Node) bool {
+	return len(doc.Content) == 0 || (len(doc.Content) == 1 && doc.Content[0].Tag == "!!null")
 }
 
 // NewOptions returns a new instance of `Options`.
@@ -107,9 +189,43 @@ func NewOptions() *Options {
 	}
 }
 
+// Clone returns a deep copy of the Options, so that a config reload can start
+// again from the command line values instead of the previously merged config.
+func (o *Options) Clone() *Options {
+	c := *o
+	c.AnnotationsAllowList = cloneLabelsAllowList(o.AnnotationsAllowList)
+	c.LabelsAllowList = cloneLabelsAllowList(o.LabelsAllowList)
+	c.MetricAllowlist = maps.Clone(o.MetricAllowlist)
+	c.MetricDenylist = maps.Clone(o.MetricDenylist)
+	c.MetricOptInList = maps.Clone(o.MetricOptInList)
+	c.Resources = maps.Clone(o.Resources)
+	c.Namespaces = slices.Clone(o.Namespaces)
+	c.NamespacesDenylist = slices.Clone(o.NamespacesDenylist)
+	return &c
+}
+
+func cloneLabelsAllowList(in LabelsAllowList) LabelsAllowList {
+	if in == nil {
+		return nil
+	}
+	out := make(LabelsAllowList, len(in))
+	for k, v := range in {
+		out[k] = slices.Clone(v)
+	}
+	return out
+}
+
 // AddFlags populated the Options struct from the command line arguments passed.
 func (o *Options) AddFlags(cmd *cobra.Command) {
 	o.cmd = cmd
+
+	// Validate from PreRunE rather than from the caller: cmd.Run blocks for the
+	// lifetime of the process, so anything the caller does after Execute() is
+	// unreachable. Returning here aborts before Run and surfaces the error
+	// through Execute().
+	o.cmd.PreRunE = func(_ *cobra.Command, _ []string) error {
+		return o.Validate()
+	}
 
 	completionCommand.SetHelpFunc(func(_ *cobra.Command, _ []string) {
 		if shellPath, ok := os.LookupEnv("SHELL"); ok {
@@ -150,14 +266,14 @@ func (o *Options) AddFlags(cmd *cobra.Command) {
 	_ = klogFlags.Set("legacy_stderr_threshold_behavior", "false") //nolint:errcheck
 	_ = klogFlags.Set("stderrthreshold", "INFO")                   //nolint:errcheck
 
-	autoshardingNotice := "When set, it is expected that --pod and --pod-namespace are both set. Most likely this should be passed via the downward API. This is used for auto-detecting sharding. If set, this has preference over statically configured sharding. This is experimental, it may be removed without notice."
+	autoshardingNotice := "When set, it is expected that --pod and --pod-namespace are both set. Most likely this should be passed via the downward API. This is used for auto-detecting sharding. If set, this has preference over statically configured sharding."
 
 	o.cmd.Flags().BoolVar(&o.CustomResourcesOnly, "custom-resource-state-only", false, "Only provide Custom Resource State metrics (experimental)")
 	o.cmd.Flags().BoolVar(&o.EnableGZIPEncoding, "enable-gzip-encoding", false, "Gzip responses when requested by clients via 'Accept-Encoding: gzip' header.")
 	o.cmd.Flags().BoolVar(&o.TrackUnscheduledPods, "track-unscheduled-pods", false, "This configuration is used in conjunction with node configuration. When this configuration is true, node configuration is empty and the metric of unscheduled pods is fetched from the Kubernetes API Server. This is experimental.")
 	o.cmd.Flags().BoolVarP(&o.Help, "help", "h", false, "Print Help text")
 	o.cmd.Flags().BoolVarP(&o.UseAPIServerCache, "use-apiserver-cache", "", false, "Sets resourceVersion=0 for ListWatch requests, using cached resources from the apiserver instead of an etcd quorum read.")
-	o.cmd.Flags().Int64Var(&o.ObjectLimit, "object-limit", 0, "The total number of objects to list per resource from the API Server. (experimental)")
+	o.cmd.Flags().Int64Var(&o.ObjectLimit, "object-limit", 0, "The maximum number of objects per resource that kube-state-metrics keeps from the API Server. (experimental)")
 	o.cmd.Flags().Int32Var(&o.Shard, "shard", int32(0), "The instances shard nominal (zero indexed) within the total number of shards. (default 0)")
 	o.cmd.Flags().IntVar(&o.Port, "port", 8080, `Port to expose metrics on.`)
 	o.cmd.Flags().IntVar(&o.TelemetryPort, "telemetry-port", 8081, `Port to expose kube-state-metrics self metrics on.`)
@@ -166,6 +282,7 @@ func (o *Options) AddFlags(cmd *cobra.Command) {
 	o.cmd.Flags().BoolVar(&o.AuthFilter, "auth-filter", false, "If true, requires authentication and authorization through Kubernetes API to access metrics endpoints")
 	o.cmd.Flags().BoolVar(&o.AutoGoMemlimit, "auto-gomemlimit", false, "Automatically set GOMEMLIMIT to match container or system memory limit. (experimental)")
 	o.cmd.Flags().Float64Var(&o.AutoGoMemlimitRatio, "auto-gomemlimit-ratio", float64(0.9), "The ratio of reserved GOMEMLIMIT memory to the detected maximum container or system memory. (experimental)")
+	o.cmd.Flags().DurationVar(&o.AutoGoMemlimitRefreshInterval, "auto-gomemlimit-refresh-interval", 0, "Interval at which to re-detect the container or system memory limit and update GOMEMLIMIT, for limits that change at runtime such as with in-place pod resize. 0 detects the limit only once at startup. Only used with --auto-gomemlimit. (experimental)")
 	o.cmd.Flags().StringVar(&o.CustomResourceConfig, "custom-resource-state-config", "", "Inline Custom Resource State Metrics config YAML (experimental)")
 	o.cmd.Flags().StringVar(&o.CustomResourceConfigFile, "custom-resource-state-config-file", "", "Path to a Custom Resource State Metrics config file (experimental)")
 	o.cmd.Flags().BoolVar(&o.ContinueWithoutCustomResourceConfigFile, "continue-without-custom-resource-state-config-file", false, "If true, Kube-state-metrics continues to run even if the config file specified by --custom-resource-state-config-file is not present. This is useful for scenarios where config file is not provided at startup but is provided later, for e.g., via configmap. Kube-state-metrics will not exit with an error if the custom-resource-state-config file is not found, instead watches and reloads when it is created.")
@@ -175,11 +292,11 @@ func (o *Options) AddFlags(cmd *cobra.Command) {
 	o.cmd.Flags().StringVar(&o.Pod, "pod", "", "Name of the pod that contains the kube-state-metrics container. "+autoshardingNotice)
 	o.cmd.Flags().StringVar(&o.TLSConfig, "tls-config", "", "Path to the TLS configuration file")
 	o.cmd.Flags().StringVar(&o.TelemetryHost, "telemetry-host", "::", `Host to expose kube-state-metrics self metrics on.`)
-	o.cmd.Flags().StringVar(&o.Config, "config", "", "Path to the kube-state-metrics options config YAML file. If this flag is set, the flags defined in the file override the command line flags.")
-	o.cmd.Flags().BoolVar(&o.ContinueWithoutConfig, "continue-without-config", false, "If true, kube-state-metrics continues to run even if the config file specified by --config is not present. This is useful for scenarios where config file is not provided at startup but is provided later, for e.g., via configmap. Kube-state-metrics will not exit with an error if the config file is not found, instead watches and reloads when it is created.")
+	o.cmd.Flags().StringVar(&o.Config, "config", "", "Path to the kube-state-metrics options config YAML file. If this flag is set, the flags defined in the file override the command line flags. Keys that do not match an option are rejected.")
+	o.cmd.Flags().BoolVar(&o.ContinueWithoutConfig, "continue-without-config", false, "If true, kube-state-metrics continues to run even if the config file specified by --config is not present. This is useful for scenarios where config file is not provided at startup but is provided later, for e.g., via configmap. Kube-state-metrics will not exit with an error if the config file is not found, instead watches and reloads when it is created. If the config file exists but is rejected, kube-state-metrics does not serve metrics until the file is fixed.")
 	o.cmd.Flags().StringVar((*string)(&o.Node), "node", "", "Name of the node that contains the kube-state-metrics pod. Most likely it should be passed via the downward API. This is used for daemonset sharding. Only available for resources (pod metrics) that support spec.nodeName fieldSelector. This is experimental.")
-	o.cmd.Flags().Var(&o.AnnotationsAllowList, "metric-annotations-allowlist", "Comma-separated list of Kubernetes annotation keys that will be used in the resource' labels metric. By default the annotations metrics are not exposed. To include them, provide a list of resource names in their plural form and Kubernetes annotation keys you would like to allow for them (Example: '=namespaces=[kubernetes.io/team,...],pods=[kubernetes.io/team],...)'. A single '*' can be provided per resource instead to allow any annotations, but that has severe performance implications (Example: '=pods=[*]'). Note that the full wildcard '*' is only effective when it is the first entry in the list; a '*' appearing after any other entry is ignored. Additionally, an asterisk (*) can be provided for resources, which will resolve to all resources, i.e., assuming '--resources=deployments,pods', '=*=[*]' will resolve to '=deployments=[*],pods=[*]'. Wildcards can also be used to match multiple annotations, but only a single '*' is supported per key pattern, i.e., '=pods=[something.example.org/foo-*]' will match annotations such as 'something.example.org/foo-bar' and 'something.example.org/foo-baz'.")
-	o.cmd.Flags().Var(&o.LabelsAllowList, "metric-labels-allowlist", "Comma-separated list of additional Kubernetes label keys that will be used in the resource' labels metric. By default the labels metrics are not exposed. To include them, provide a list of resource names in their plural form and Kubernetes label keys you would like to allow for them (Example: '=namespaces=[k8s-label-1,k8s-label-n,...],pods=[app],...)'. A single '*' can be provided per resource instead to allow any labels, but that has severe performance implications (Example: '=pods=[*]'). Note that the full wildcard '*' is only effective when it is the first entry in the list; a '*' appearing after any other entry is ignored. Additionally, an asterisk (*) can be provided as a key, which will resolve to all resources, i.e., assuming '--resources=deployments,pods', '=*=[*]' will resolve to '=deployments=[*],pods=[*]'. Wildcards can also be used to match multiple labels, but only a single '*' is supported per key pattern, i.e., '=pods=[something.example.org/foo-*]' will match labels such as 'something.example.org/foo-bar' and 'something.example.org/foo-baz'.")
+	o.cmd.Flags().Var(&o.AnnotationsAllowList, "metric-annotations-allowlist", "Comma-separated list of Kubernetes annotation keys that will be used in the resource' labels metric. By default the annotations metrics are not exposed. To include them, provide a list of resource names in their plural form and Kubernetes annotation keys you would like to allow for them (Example: '=namespaces=[kubernetes.io/team,...],pods=[kubernetes.io/team],...)'. A single '*' can be provided per resource instead to allow any annotations, but that has severe performance implications (Example: '=pods=[*]'). Note that the full wildcard '*' is only effective when it is the first entry in the list; a '*' appearing after any other entry is ignored. Additionally, an asterisk (*) can be provided for resources, which will resolve to all resources, i.e., assuming '--resources=deployments,pods', '=*=[*]' will resolve to '=deployments=[*],pods=[*]'. Wildcards can also be used to match multiple annotations, but only a single '*' is supported per key pattern, i.e., '=pods=[something.example.org/foo-*]' will match annotations such as 'something.example.org/foo-bar' and 'something.example.org/foo-baz'. Wildcards never match 'kubectl.kubernetes.io/last-applied-configuration', which holds a copy of the whole object; list it by its exact key to include it.")
+	o.cmd.Flags().Var(&o.LabelsAllowList, "metric-labels-allowlist", "Comma-separated list of additional Kubernetes label keys that will be used in the resource' labels metric. By default the labels metrics are not exposed. To include them, provide a list of resource names in their plural form and Kubernetes label keys you would like to allow for them (Example: '=namespaces=[k8s-label-1,k8s-label-n,...],pods=[app],...)'. A single '*' can be provided per resource instead to allow any labels, but that has severe performance implications (Example: '=pods=[*]'). Note that the full wildcard '*' is only effective when it is the first entry in the list; a '*' appearing after any other entry is ignored. Additionally, an asterisk (*) can be provided as a key, which will resolve to all resources, i.e., assuming '--resources=deployments,pods', '=*=[*]' will resolve to '=deployments=[*],pods=[*]'. Wildcards can also be used to match multiple labels, but only a single '*' is supported per key pattern, i.e., '=pods=[something.example.org/foo-*]' will match labels such as 'something.example.org/foo-bar' and 'something.example.org/foo-baz'. Wildcards never match 'kubectl.kubernetes.io/last-applied-configuration', which holds a copy of the whole object; list it by its exact key to include it.")
 	o.cmd.Flags().Var(&o.MetricAllowlist, "metric-allowlist", "Comma-separated list of metrics to be exposed. This list comprises of exact metric names and/or *ECMAScript-based* regex patterns. The allowlist and denylist are mutually exclusive.")
 	o.cmd.Flags().Var(&o.MetricDenylist, "metric-denylist", "Comma-separated list of metrics not to be enabled. This list comprises of exact metric names and/or *ECMAScript-based* regex patterns. The allowlist and denylist are mutually exclusive.")
 	o.cmd.Flags().Var(&o.MetricOptInList, "metric-opt-in-list", "Comma-separated list of metrics which are opt-in and not enabled by default. This is in addition to the metric allow- and denylists")
@@ -191,6 +308,7 @@ func (o *Options) AddFlags(cmd *cobra.Command) {
 	o.cmd.Flags().DurationVar(&o.ServerWriteTimeout, "server-write-timeout", defaultServerWriteTimeout, "The maximum duration before timing out writes of the response. Align with the scrape interval or timeout of scraping clients..")
 	o.cmd.Flags().DurationVar(&o.ServerIdleTimeout, "server-idle-timeout", defaultServerIdleTimeout, "The maximum amount of time to wait for the next request when keep-alives are enabled. Align with the idletimeout of your scrape clients.")
 	o.cmd.Flags().DurationVar(&o.ServerReadHeaderTimeout, "server-read-header-timeout", defaultServerReadHeaderTimeout, "The maximum duration for reading the header of requests.")
+	o.cmd.Flags().DurationVar(&o.ShutdownDelay, "shutdown-delay", 0, "How long to keep serving after receiving SIGTERM before shutting down, so that service discovery can stop sending scrapes to this instance first. In-flight requests are then given up to 3s to finish. Keep it below the pod's terminationGracePeriodSeconds minus those 3s.")
 }
 
 // Parse parses the flag definitions from the argument list.
@@ -206,22 +324,35 @@ func (o *Options) Usage() {
 
 // Validate validates arguments
 func (o *Options) Validate() error {
-	shardableResource := "pods"
-	if o.Node == "" {
-		return nil
-	}
-	for _, x := range o.Resources.AsSlice() {
-		if x != shardableResource {
-			return fmt.Errorf("resource %s can't be sharded by field selector spec.nodeName", x)
+	if o.Node != "" {
+		shardableResource := "pods"
+		for _, x := range o.Resources.AsSlice() {
+			if x != shardableResource {
+				return fmt.Errorf("resource %s can't be sharded by field selector spec.nodeName", x)
+			}
 		}
 	}
 
-	if o.AutoGoMemlimitRatio <= 0.0 || o.AutoGoMemlimitRatio > 1.0 {
+	// NaN compares false against every bound, so reject it explicitly.
+	if math.IsNaN(o.AutoGoMemlimitRatio) || o.AutoGoMemlimitRatio <= 0.0 || o.AutoGoMemlimitRatio > 1.0 {
 		return fmt.Errorf("value for --auto-gomemlimit-ratio=%f must be greater than 0 and less than or equal to 1", o.AutoGoMemlimitRatio)
+	}
+
+	if o.AutoGoMemlimitRefreshInterval < 0 {
+		return fmt.Errorf("value for --auto-gomemlimit-refresh-interval=%s must be equal or greater than 0", o.AutoGoMemlimitRefreshInterval)
 	}
 
 	if o.ObjectLimit < 0 {
 		return fmt.Errorf("value for --object-limit=%d must be equal or greater than 0", o.ObjectLimit)
+	}
+
+	// Out-of-range shard settings match no objects and silently serve an empty /metrics.
+	if o.TotalShards < 1 {
+		return fmt.Errorf("value for --total-shards=%d must be greater than 0", o.TotalShards)
+	}
+
+	if o.Shard < 0 || int(o.Shard) >= o.TotalShards {
+		return fmt.Errorf("value for --shard=%d must be between 0 and %d (--total-shards minus 1)", o.Shard, o.TotalShards-1)
 	}
 
 	return nil
