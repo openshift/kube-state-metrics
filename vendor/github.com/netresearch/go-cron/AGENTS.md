@@ -10,7 +10,7 @@ Cron spec parser and job scheduler for Go (successor to robfig/cron).
 
 | Attribute | Value |
 |-----------|-------|
-| Language | Go 1.25+ (CI tests 1.25.x + 1.26.x) |
+| Language | Go 1.26+ (two most recent Go releases; CI tests the go.mod toolchain, currently go1.27.3) |
 | Module | `github.com/netresearch/go-cron` |
 | Type | Library (zero external dependencies) |
 | API | Drop-in replacement for `robfig/cron/v3` |
@@ -53,12 +53,19 @@ Cron spec parser and job scheduler for Go (successor to robfig/cron).
 | [ADR-013](docs/adr/ADR-013-heap-index-tracking.md) | Entry Heap Index | Entry stores heapIndex for O(log n) removal |
 | [ADR-014](docs/adr/ADR-014-max-idle-duration.md) | Max Idle Duration | 100,000 hours as practical infinity for responsive idle |
 | [ADR-015](docs/adr/ADR-015-zero-time-sentinel.md) | Zero Time Sentinel | time.Time{} signals schedule exhaustion |
-| [ADR-016](docs/adr/ADR-016-dst-normalization.md) | DST Normalization | ISC cron behavior for spring-forward/fall-back |
+| [ADR-016](docs/adr/ADR-016-dst-normalization.md) | DST Normalization | ISC cron behavior for spring-forward; its fall-back part is superseded by ADR-027 |
 | [ADR-017](docs/adr/ADR-017-job-with-context.md) | JobWithContext | Optional interface for context-aware jobs |
 | [ADR-018](docs/adr/ADR-018-run-flags.md) | Run Flags | WithRunImmediately() and WithRunOnce() entry flags |
 | [ADR-019](docs/adr/ADR-019-atomic-entry-limit.md) | Atomic Entry Limit | CAS loop for lock-free entry count limiting |
 | [ADR-020](docs/adr/ADR-020-feature-scope-boundary.md) | Feature Scope Boundary | What belongs in go-cron vs external tools |
 | [ADR-021](docs/adr/ADR-021-quoted-timezone-values.md) | Quoted Timezone Values | `TZ="America/New_York"` and `CRON_TZ='...'` accepted |
+| [ADR-022](docs/adr/ADR-022-drain-and-upsert.md) | Drain and Upsert | `DrainAndUpsertJob` pauses, drains, swaps - no stale fire |
+| [ADR-023](docs/adr/ADR-023-run-info-in-context.md) | Run Info in Context | Scheduled time and trigger kind via `RunInfoFromContext` |
+| [ADR-024](docs/adr/ADR-024-remove-and-wait.md) | Remove and Wait | `RemoveAndWait` takes the tracker in the removal step, waits outside the run loop |
+| [ADR-025](docs/adr/ADR-025-locker-interface.md) | Locker Interface | `Locker`, `SkipDuplicateRuns`, `SkipWhileLocked` in the library, stores stay out; dedup key = name + scheduled time in UTC, fail closed |
+| [ADR-026](docs/adr/ADR-026-aligned-intervals.md) | Aligned Intervals | `@every_aligned` fires on the epoch grid, `@every_start` from start; `AlignEvery` sets plain `@every`; intervals skip the DST fall-back guard |
+| [ADR-027](docs/adr/ADR-027-fall-back-by-rhythm.md) | Fall-Back by Rhythm | In a repeated fall-back hour, specs that run hourly or more often keep their rhythm; fixed times run once (supersedes the fall-back part of ADR-016) |
+| [ADR-028](docs/adr/ADR-028-entry-name-as-hash-key.md) | Entry Name as Hash Key | A named job on the built-in `Parser` uses its name as the `H` key, then the parser's key; `ScheduleParser` stays unchanged |
 
 When proposing changes that conflict with an ADR, you MUST:
 1. Read the full ADR including alternatives considered
@@ -138,6 +145,7 @@ import (
 | `heap.go` | Min-heap implementation for entry scheduling |
 | `missed.go` | `WithMissedPolicy` for catch-up of missed jobs |
 | `constantdelay.go` | `ConstantDelaySchedule` for `@every` intervals |
+| `aligned.go` | `AlignedSchedule` for `@every_aligned` (and `@every` with `AlignEvery`) |
 | `workflow.go` | DAG execution engine with cascade skip logic (#312) |
 | `triggered.go` | `TriggeredSchedule` for `@triggered`/`@manual`/`@none` on-demand jobs |
 | `doc.go` | Package documentation and cron expression syntax |
@@ -194,7 +202,7 @@ than chasing it.
 | `docs/OPERATIONS.md` | Production deployment, shutdown, monitoring |
 | `docs/TROUBLESHOOTING.md` | Common issues and debugging techniques |
 | `docs/PROJECT_INDEX.md` | Complete project file index |
-| `docs/adr/` | Architecture Decision Records (22 ADRs) |
+| `docs/adr/` | Architecture Decision Records (29 ADRs) |
 
 ## Releasing
 
@@ -275,7 +283,7 @@ func TestSchedule(t *testing.T) {
 - Never log user-provided cron expressions without sanitization
 - `Recover()` wrapper should be default for production use
 - Timezone names are user-controlled input - validate with `time.LoadLocation`
-- CI runs: govulncheck, gosec, CodeQL, gitleaks, trivy
+- CI runs: govulncheck, gosec, CodeQL, betterleaks, trivy
 
 ## When stuck
 
